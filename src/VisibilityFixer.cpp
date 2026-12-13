@@ -29,16 +29,21 @@ namespace VisibilityFixer
     {
         using Slot = RE::BIPED_MODEL::BipedObjectSlot;
 
-        // Modular clothing slots (e.g. TAWOBA / TEWOBA bikini tops & bottoms) using exact CK slot bits (slot - 30).
+        // Modular clothing slots (e.g. TAWOBA / TEWOBA / Stormcloak Bikini tops & bottoms) using exact CK slot bits (slot - 30).
         constexpr Slot kModChestPrimarySlot = static_cast<Slot>(1u << 16);   // Slot 46
         constexpr Slot kModPelvisPrimarySlot = static_cast<Slot>(1u << 19);  // Slot 49
         constexpr Slot kModPelvisSecondarySlot = static_cast<Slot>(1u << 22);// Slot 52
         constexpr Slot kModChestSecondarySlot = static_cast<Slot>(1u << 26); // Slot 56
+        constexpr std::size_t kModChestPrimaryIndex = 16;   // Slot 46
+        constexpr std::size_t kModPelvisPrimaryIndex = 19;  // Slot 49
+        constexpr std::size_t kModPelvisSecondaryIndex = 22;// Slot 52
+        constexpr std::size_t kModChestSecondaryIndex = 26; // Slot 56
 
         double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
         constexpr double kFrameBudgetSeconds = 0.002;
         constexpr double kSlowWorkSeconds = 0.025;
         constexpr double kDeepResetMinSpacingSeconds = 0.25;
+        constexpr double kLoadedSettleSeconds = 1.5;
         constexpr float kMinValidNodeScale = 0.001f;
         constexpr float kZeroAlphaThreshold = 0.05f;
         constexpr float kAlphaCheckMaxDistSq = 3000.0f * 3000.0f;
@@ -98,9 +103,17 @@ namespace VisibilityFixer
             bool missingFace{};
             bool hasBodyArmor{};
             bool hasBodyClone{};
+            bool hasHandsClone{};
+            bool hasFeetClone{};
+            bool hasValidChestClone{};
+            bool hasValidPelvisClone{};
             std::uint32_t bodyItemForm{};
             std::uint32_t handsItemForm{};
             std::uint32_t feetItemForm{};
+            std::uint32_t chestPrimaryForm{};
+            std::uint32_t chestSecondaryForm{};
+            std::uint32_t pelvisPrimaryForm{};
+            std::uint32_t pelvisSecondaryForm{};
             std::uint32_t refreshMask{};
             std::uint8_t brokenPartMask{};
 
@@ -134,7 +147,7 @@ namespace VisibilityFixer
         // short strings here without ever calling TESForm::LookupByID or touching game objects.
         struct EventInbox
         {
-            struct LoadedEvent { FixPolicy::Session::Token epoch; RE::FormID formID; };
+            struct LoadedEvent { FixPolicy::Session::Token epoch; RE::FormID formID; double readyAt{}; };
             struct ContainerEvent { FixPolicy::Session::Token epoch; RE::FormID oldID; RE::FormID newID; RE::FormID baseObj; };
             struct EquipEvent { FixPolicy::Session::Token epoch; RE::FormID actorID; RE::FormID baseObj; bool equipped; };
             struct SceneEvent { FixPolicy::Session::Token epoch; std::string name; std::string arg; float number; };
@@ -148,7 +161,7 @@ namespace VisibilityFixer
             void PushLoaded(FixPolicy::Session::Token epoch, RE::FormID id)
             {
                 std::scoped_lock lock(mutex);
-                if (loaded.size() < kMaxLoadedInboxEntries) loaded.push_back({epoch, id});
+                if (loaded.size() < kMaxLoadedInboxEntries) loaded.push_back({epoch, id, 0.0});
             }
             void PushContainer(FixPolicy::Session::Token epoch, RE::FormID oldID, RE::FormID newID, RE::FormID baseObj)
             {
@@ -165,6 +178,11 @@ namespace VisibilityFixer
                 std::scoped_lock lock(mutex);
                 if (scene.size() < kMaxInboxEntries) scene.push_back({epoch, std::move(name), std::move(arg), number});
             }
+            void ClearLoaded()
+            {
+                std::scoped_lock lock(mutex);
+                loaded.clear();
+            }
             void Clear()
             {
                 std::scoped_lock lock(mutex);
@@ -178,12 +196,21 @@ namespace VisibilityFixer
         // All game objects, scene state and queues are used strictly on the main thread.
         FixPolicy::Session session;
         std::uint64_t currentGeneration{};
+        std::uint64_t appliedConfigRevision{};
         double startedAt{}, readyAt{}, nextScan{}, nextPrune{}, nextDeepResetAllowed{};
+        bool wasInLoadingMenu{};
         NPCFix::Configuration config;
         std::atomic<unsigned> integrationFlags{};
         std::atomic<bool> acceptLoadEvents{false};
         EventInbox inbox;
-        std::deque<EventInbox::LoadedEvent> pendingLoadedEvents;
+        struct SettlingLoadedActor
+        {
+            std::uint32_t key{};
+            RE::ActorHandle handle{};
+            double readyAt{};
+        };
+        std::deque<EventInbox::LoadedEvent> pendingLoadedRaw;
+        std::deque<SettlingLoadedActor> pendingLoadedActors;
         std::deque<EventInbox::ContainerEvent> pendingContainerEvents;
         std::deque<EventInbox::EquipEvent> pendingEquipEvents;
         FixPolicy::Queue<RE::ActorHandle> queue;
@@ -193,13 +220,62 @@ namespace VisibilityFixer
         FixPolicy::Scenes scenes;
         FixPolicy::ActorGuards actorGuards;
         FixPolicy::BathingGuards bathingGuards;
+        constexpr std::uint8_t kOutfitHasModChest = 1u << 0;
+        constexpr std::uint8_t kOutfitHasModPelvis = 1u << 1;
+        constexpr std::uint8_t kOutfitHasHands = 1u << 2;
+        constexpr std::uint8_t kOutfitHasFeet = 1u << 3;
         std::unordered_map<std::uint32_t, CleanInventoryEntry> cleanInventoryCache;
+        std::unordered_map<RE::FormID, std::uint8_t> outfitSlotMaskCache;
         std::array<RE::TESFaction*, 2> followerFactions{};
         std::array<RE::TESRace*, 3> excludedSpecialRaces{};
         RE::TESFaction* ostimFaction{};
         RE::TESFaction* sexlabFaction{};
         RE::SpellItem* bathingSpell{};
         std::array<RE::EffectSetting*, 2> bathingEffects{};
+
+        struct CachedKeywords
+        {
+            bool resolved{};
+            std::array<RE::BGSKeyword*, 16> nonHumanoidRaces{};
+            std::size_t nonHumanoidCount{};
+            RE::BGSKeyword* actorTypeNPC{};
+            RE::BGSKeyword* actorTypeHumanoid{};
+            RE::BGSKeyword* actorTypeUndead{};
+            RE::BGSKeyword* actorTypeDaedra{};
+            std::array<RE::BGSKeyword*, 32> ddAny{};
+            std::size_t ddAnyCount{};
+            std::array<RE::BGSKeyword*, 16> ddHeavyBondage{};
+            std::size_t ddHeavyBondageCount{};
+            std::array<RE::BGSKeyword*, 16> ddPelvis{};
+            std::size_t ddPelvisCount{};
+            std::array<RE::BGSKeyword*, 16> ddChest{};
+            std::size_t ddChestCount{};
+        };
+        CachedKeywords cachedKeywords{};
+
+        template <class FormT, std::size_t N>
+        bool HasAnyCachedKeyword(FormT* form, const std::array<RE::BGSKeyword*, N>& list, std::size_t count)
+        {
+            if (!form || count == 0) return false;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (auto* kw = list[i]) {
+                    if constexpr (requires { form->HasKeyword(kw); }) {
+                        if (form->HasKeyword(kw)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+        template <class FormT>
+        bool HasSingleCachedKeyword(FormT* form, RE::BGSKeyword* kw)
+        {
+            if (!form || !kw) return false;
+            if constexpr (requires { form->HasKeyword(kw); }) {
+                return form->HasKeyword(kw);
+            } else {
+                return false;
+            }
+        }
 
         bool EqualCaseInsensitive(std::string_view a, std::string_view b)
         {
@@ -290,15 +366,17 @@ namespace VisibilityFixer
             if (value == currentGeneration) return;
             currentGeneration = value;
             acceptLoadEvents.store(false, std::memory_order_relaxed);
-            pendingLoadedEvents.clear();
+            pendingLoadedRaw.clear();
+            pendingLoadedActors.clear();
             pendingContainerEvents.clear();
             pendingEquipEvents.clear();
             queue.Reset(); checks.Reset(); repairs.Reset(); discovery.Reset(); scenes.Reset();
-            actorGuards.Reset(); bathingGuards.Reset(); cleanInventoryCache.clear();
+            actorGuards.Reset(); bathingGuards.Reset(); cleanInventoryCache.clear(); outfitSlotMaskCache.clear();
             startedAt = Now();
             readyAt = startedAt + config.startupDelay;
             nextScan = readyAt; nextPrune = readyAt + 60;
             nextDeepResetAllowed = 0.0;
+            wasInLoadingMenu = false;
         }
         template <class F> void Submit(FixPolicy::Session::Token epoch, F work)
         {
@@ -318,6 +396,13 @@ namespace VisibilityFixer
             if (const auto race = actor->GetRace(); race && race->skin) return race->skin;
             return nullptr;
         }
+        bool IsActorSkinArmor(RE::Actor* actor, const RE::TESForm* form)
+        {
+            if (!actor || !form) return false;
+            if (const auto base = actor->GetActorBase(); base && base->skin == form) return true;
+            if (const auto race = actor->GetRace(); race && race->skin == form) return true;
+            return false;
+        }
         const std::array<RE::BSFixedString, 2>& SkeletonRootNodeNames()
         {
             static const std::array<RE::BSFixedString, 2> names{
@@ -325,24 +410,6 @@ namespace VisibilityFixer
                 RE::BSFixedString("NPC Root [Root]")
             };
             return names;
-        }
-        bool IsDeviousDeviceArmor(RE::TESObjectARMO* armor)
-        {
-            if (!armor) return false;
-            for (const auto kw : {"zad_Lockable", "zad_InventoryDevice", "zad_DeviousHeavyBondage",
-                                  "zad_DeviousSuit", "zad_DeviousBoots", "zad_DeviousGloves", "zad_DeviousHarness"}) {
-                if (armor->HasKeywordString(kw)) return true;
-            }
-            return false;
-        }
-        bool IsHeavyBondageArmor(RE::TESObjectARMO* armor)
-        {
-            if (!armor) return false;
-            for (const auto kw : {"zad_DeviousHeavyBondage", "zad_DeviousArmbinder", "zad_DeviousArmbinderElbow",
-                                  "zad_DeviousYoke", "zad_DeviousYokeBB", "zad_DeviousStraitJacket", "zad_DeviousPetsuit"}) {
-                if (armor->HasKeywordString(kw)) return true;
-            }
-            return false;
         }
         bool IsModularChestArmor(RE::TESObjectARMO* armor)
         {
@@ -352,22 +419,94 @@ namespace VisibilityFixer
         {
             return armor && (armor->HasPartOf(kModPelvisPrimarySlot) || armor->HasPartOf(kModPelvisSecondarySlot));
         }
+        bool IsDeviousDeviceArmor(RE::TESObjectARMO* armor)
+        {
+            if (!armor) return false;
+            if (cachedKeywords.resolved) {
+                return HasAnyCachedKeyword(armor, cachedKeywords.ddAny, cachedKeywords.ddAnyCount);
+            }
+            for (const auto kw : {"zad_Lockable", "zad_InventoryDevice", "zad_DeviousHeavyBondage",
+                                  "zad_DeviousArmbinder", "zad_DeviousArmbinderElbow", "zad_DeviousYoke",
+                                  "zad_DeviousYokeBB", "zad_DeviousStraitJacket", "zad_DeviousPetsuit",
+                                  "zad_DeviousSuit", "zad_DeviousBoots", "zad_DeviousGloves", "zad_DeviousHarness",
+                                  "zad_DeviousBelt", "zad_DeviousChastityBelt", "zad_DeviousPlugVaginal",
+                                  "zad_DeviousPlugAnal", "zad_DeviousPiercingsVaginal", "zad_DeviousCorset", "zad_DeviousBra"}) {
+                if (armor->HasKeywordString(kw)) return true;
+            }
+            return false;
+        }
+        bool IsHeavyBondageArmor(RE::TESObjectARMO* armor)
+        {
+            if (!armor) return false;
+            if (cachedKeywords.resolved) {
+                return HasAnyCachedKeyword(armor, cachedKeywords.ddHeavyBondage, cachedKeywords.ddHeavyBondageCount);
+            }
+            for (const auto kw : {"zad_DeviousHeavyBondage", "zad_DeviousArmbinder", "zad_DeviousArmbinderElbow",
+                                  "zad_DeviousYoke", "zad_DeviousYokeBB", "zad_DeviousStraitJacket", "zad_DeviousPetsuit"}) {
+                if (armor->HasKeywordString(kw)) return true;
+            }
+            return false;
+        }
+        bool IsPelvisDeviousDeviceArmor(RE::TESObjectARMO* armor)
+        {
+            if (!IsDeviousDeviceArmor(armor)) return false;
+            if (IsModularPelvisArmor(armor)) return true;
+            if (cachedKeywords.resolved) {
+                return HasAnyCachedKeyword(armor, cachedKeywords.ddPelvis, cachedKeywords.ddPelvisCount);
+            }
+            for (const auto kw : {"zad_DeviousBelt", "zad_DeviousChastityBelt", "zad_DeviousHarness",
+                                  "zad_DeviousSuit", "zad_DeviousPlugVaginal", "zad_DeviousPlugAnal"}) {
+                if (armor->HasKeywordString(kw)) return true;
+            }
+            return false;
+        }
+        bool IsChestDeviousDeviceArmor(RE::TESObjectARMO* armor)
+        {
+            if (!IsDeviousDeviceArmor(armor)) return false;
+            if (IsModularChestArmor(armor)) return true;
+            if (cachedKeywords.resolved) {
+                return HasAnyCachedKeyword(armor, cachedKeywords.ddChest, cachedKeywords.ddChestCount);
+            }
+            for (const auto kw : {"zad_DeviousBra", "zad_DeviousCorset", "zad_DeviousHarness",
+                                  "zad_DeviousSuit", "zad_DeviousHeavyBondage", "zad_DeviousStraitJacket", "zad_DeviousPetsuit"}) {
+                if (armor->HasKeywordString(kw)) return true;
+            }
+            return false;
+        }
         bool SceneProtected(RE::Actor* actor, double now)
         {
             const auto key = actor->GetHandle().native_handle();
+            const auto flags = integrationFlags.load(std::memory_order_relaxed);
+            const bool ostimPresent = (flags & 2u) != 0u || ostimFaction != nullptr;
+            const bool sexlabPresent = (flags & 4u) != 0u || sexlabFaction != nullptr;
+            if (!ostimPresent && !sexlabPresent && !scenes.Active() && !scenes.Protected(now)) {
+                return false;
+            }
             const bool participantStatesAvailable = (!scenes.OStimActive() || ostimFaction) &&
                                                     (!scenes.SexLabActive() || sexlabFaction);
             if (scenes.Active() && !participantStatesAvailable)
                 return actorGuards.Protected(key, now, false, -1, false, true, true, false);
             bool animated{};
             bool graphActive{};
-            if (actor->GetActorRuntimeData().currentProcess)
-                for (const auto variable : {"OActive", "SexLabActive", "SexLabLocked", "bSexLabIsAnimating"}) {
-                    if (actor->GetGraphVariableBool(variable, animated) && animated) {
-                        graphActive = true;
-                        break;
+            if (!actor->IsDead() && actor->GetActorRuntimeData().currentProcess) {
+                static const RE::BSFixedString kOActive("OActive");
+                static const std::array<RE::BSFixedString, 3> kSexLabVars{
+                    RE::BSFixedString("SexLabActive"),
+                    RE::BSFixedString("SexLabLocked"),
+                    RE::BSFixedString("bSexLabIsAnimating")
+                };
+                if (ostimPresent && actor->GetGraphVariableBool(kOActive, animated) && animated) {
+                    graphActive = true;
+                }
+                if (!graphActive && sexlabPresent) {
+                    for (const auto& variable : kSexLabVars) {
+                        if (actor->GetGraphVariableBool(variable, animated) && animated) {
+                            graphActive = true;
+                            break;
+                        }
                     }
                 }
+            }
             const bool ostimMember = ostimFaction && actor->IsInFaction(ostimFaction);
             const auto sexlabRank = sexlabFaction ? actor->GetFactionRank(sexlabFaction, false) : -1;
             return actorGuards.Protected(key, now, ostimMember, sexlabRank,
@@ -396,9 +535,11 @@ namespace VisibilityFixer
         {
             const auto player = RE::PlayerCharacter::GetSingleton();
             if (!actor || !player) return true;
-            if (actor->GetParentCell() != player->GetParentCell()) {
-                const auto pCell = player->GetParentCell();
-                if (pCell && pCell->IsInteriorCell()) return false;
+            const auto aCell = actor->GetParentCell();
+            const auto pCell = player->GetParentCell();
+            if (aCell != pCell) {
+                if ((pCell && pCell->IsInteriorCell()) || (aCell && aCell->IsInteriorCell())) return false;
+                if (actor->GetWorldspace() != player->GetWorldspace()) return false;
             }
             return actor->GetPosition().GetSquaredDistance(player->GetPosition()) <= maxDistSq;
         }
@@ -409,13 +550,22 @@ namespace VisibilityFixer
             for (const auto excluded : excludedSpecialRaces) {
                 if (excluded && race == excluded) return false;
             }
-            for (const auto keyword : {"ActorTypeHorse", "ActorTypeAnimal", "ActorTypeCreature", "ActorTypeDragon",
-                                       "ActorTypeDwarven", "ActorTypeTroll", "ActorTypeGiant", "ActorTypeFamiliar"}) {
-                if (race->HasKeywordString(keyword)) return false;
+            if (cachedKeywords.resolved) {
+                if (HasAnyCachedKeyword(race, cachedKeywords.nonHumanoidRaces, cachedKeywords.nonHumanoidCount)) return false;
+                if (HasSingleCachedKeyword(race, cachedKeywords.actorTypeNPC)
+                    || HasSingleCachedKeyword(race, cachedKeywords.actorTypeHumanoid)) return true;
+                if (race->data.flags.any(RE::RACE_DATA::Flag::kPlayable, RE::RACE_DATA::Flag::kFaceGenHead)) return true;
+                if (HasSingleCachedKeyword(race, cachedKeywords.actorTypeUndead)
+                    || HasSingleCachedKeyword(race, cachedKeywords.actorTypeDaedra)) return false;
+            } else {
+                for (const auto keyword : {"ActorTypeHorse", "ActorTypeAnimal", "ActorTypeCreature", "ActorTypeDragon",
+                                           "ActorTypeDwarven", "ActorTypeTroll", "ActorTypeGiant", "ActorTypeFamiliar"}) {
+                    if (race->HasKeywordString(keyword)) return false;
+                }
+                if (race->HasKeywordString("ActorTypeNPC") || race->HasKeywordString("ActorTypeHumanoid")) return true;
+                if (race->data.flags.any(RE::RACE_DATA::Flag::kPlayable, RE::RACE_DATA::Flag::kFaceGenHead)) return true;
+                if (race->HasKeywordString("ActorTypeUndead") || race->HasKeywordString("ActorTypeDaedra")) return false;
             }
-            if (race->HasKeywordString("ActorTypeNPC") || race->HasKeywordString("ActorTypeHumanoid")) return true;
-            if (race->data.flags.any(RE::RACE_DATA::Flag::kPlayable, RE::RACE_DATA::Flag::kFaceGenHead)) return true;
-            if (race->HasKeywordString("ActorTypeUndead") || race->HasKeywordString("ActorTypeDaedra")) return false;
             const auto base = actor->GetActorBase();
             return base && (base->defaultOutfit || base->sleepOutfit);
         }
@@ -427,6 +577,19 @@ namespace VisibilityFixer
                 if (faction && actor->IsInFaction(faction)) return true;
             }
             return false;
+        }
+        bool IsInHighProcess(RE::Actor* actor)
+        {
+            if (!actor) return false;
+            const auto proc = actor->GetActorRuntimeData().currentProcess;
+            if (!proc) return false;
+            if constexpr (requires { proc->InHighProcess(); }) {
+                return proc->InHighProcess();
+            } else if constexpr (requires { proc->processLevel; }) {
+                return proc->processLevel == RE::PROCESS_TYPE::kHigh;
+            } else {
+                return true;
+            }
         }
         bool IsSleepingActor(RE::Actor* actor)
         {
@@ -446,7 +609,7 @@ namespace VisibilityFixer
             if (dead && NPCFix::ActorAccess::HasExtraDataType(actor, RE::ExtraDataType::kAshPileRef)) {
                 return "ash pile / disintegrated corpse";
             }
-            if (!dead && !actor->GetActorRuntimeData().currentProcess) return "actor process unavailable";
+            if (!dead && !IsInHighProcess(actor)) return "not in high process";
             if (!Humanoid(actor)) return "non-humanoid actor";
             if (!dead && NPCFix::ActorAccess::IsCurrentDialogueSpeaker(actor, RE::MenuTopicManager::GetSingleton())) return "active player dialogue";
             if (!dead && actor->IsInCombat()) return "combat";
@@ -458,7 +621,7 @@ namespace VisibilityFixer
             if (config.ignoreFollowers && IsFollowerActor(actor)) {
                 return "teammate/commanded/follower actor";
             }
-            if (BathingProtected(actor, now)) return "bathing/redressing protection";
+            if (!dead && BathingProtected(actor, now)) return "bathing/redressing protection";
             if (SceneProtected(actor, now)) return "scene/post-scene protection";
             return nullptr;
         }
@@ -484,7 +647,7 @@ namespace VisibilityFixer
             }
             return false;
         }
-        bool ArmorHasModelForSlot(RE::Actor* actor, RE::TESObjectARMO* armor, Slot slot)
+        bool ArmorHasModelForSlot(RE::Actor* actor, RE::TESObjectARMO* armor, Slot slot, bool requireExactSex = false)
         {
             if (!actor || !armor || !armor->HasPartOf(slot)) return false;
             const auto base = actor->GetActorBase();
@@ -498,17 +661,19 @@ namespace VisibilityFixer
                 if (!addon || !addon->HasPartOf(slot) || !AddonValidForRace(addon, race)) continue;
                 const auto model = addon->bipedModels[sexIdx].GetModel();
                 if (model && *model) return true;
-                const auto fallbackModel = addon->bipedModels[altSexIdx].GetModel();
-                if (fallbackModel && *fallbackModel) return true;
+                if (!requireExactSex) {
+                    const auto fallbackModel = addon->bipedModels[altSexIdx].GetModel();
+                    if (fallbackModel && *fallbackModel) return true;
+                }
             }
             return false;
         }
-        bool UsableArmorForSlot(RE::Actor* actor, RE::TESObjectARMO* armor, Slot slot, bool allowNonPlayable = true)
+        bool UsableArmorForSlot(RE::Actor* actor, RE::TESObjectARMO* armor, Slot slot, bool allowNonPlayable = true, bool requireExactSex = false)
         {
             if (!actor || !armor) return false;
-            if (armor == GetActorSkin(actor)) return false;
+            if (IsActorSkinArmor(actor, armor)) return false;
             if (!allowNonPlayable && !NPCFix::ActorAccess::IsPlayable(armor)) return false;
-            return ArmorHasModelForSlot(actor, armor, slot);
+            return ArmorHasModelForSlot(actor, armor, slot, requireExactSex);
         }
         bool FormTreeContainsArmor(RE::TESForm* form, const RE::TESObjectARMO* target, int depth = 0)
         {
@@ -532,19 +697,65 @@ namespace VisibilityFixer
             }
             return false;
         }
+        void CollectOutfitSlotMask(RE::TESForm* form, std::uint8_t& mask, int depth = 0)
+        {
+            if (!form || depth > 8) return;
+            if (const auto armor = form->As<RE::TESObjectARMO>()) {
+                if (!armor->HasPartOf(Slot::kBody)) {
+                    if (IsModularChestArmor(armor)) mask |= kOutfitHasModChest;
+                    if (IsModularPelvisArmor(armor)) mask |= kOutfitHasModPelvis;
+                    if (armor->HasPartOf(Slot::kHands)) mask |= kOutfitHasHands;
+                    if (armor->HasPartOf(Slot::kFeet)) mask |= kOutfitHasFeet;
+                }
+                return;
+            }
+            if (const auto lev = form->As<RE::TESLevItem>()) {
+                const auto* data = LeveledEntriesData(lev->entries);
+                const auto count = static_cast<std::size_t>(static_cast<std::uint8_t>(lev->numEntries));
+                if (!data || count == 0) return;
+                for (std::size_t i = 0; i < count; ++i) {
+                    CollectOutfitSlotMask(data[i].form, mask, depth + 1);
+                    if (mask == (kOutfitHasModChest | kOutfitHasModPelvis | kOutfitHasHands | kOutfitHasFeet)) return;
+                }
+            }
+        }
+        std::uint8_t GetOutfitSlotMask(RE::BGSOutfit* outfit)
+        {
+            if (!outfit) return 0u;
+            const auto id = outfit->GetFormID();
+            const bool cacheable = (id != 0) && ((id >> 24) != 0xFFu);
+            if (cacheable) {
+                if (const auto it = outfitSlotMaskCache.find(id); it != outfitSlotMaskCache.end()) {
+                    return it->second;
+                }
+            }
+            std::uint8_t mask = 0u;
+            for (const auto item : outfit->outfitItems) {
+                CollectOutfitSlotMask(item, mask);
+                if (mask == (kOutfitHasModChest | kOutfitHasModPelvis | kOutfitHasHands | kOutfitHasFeet)) break;
+            }
+            if (cacheable) {
+                if (outfitSlotMaskCache.size() > 4096) outfitSlotMaskCache.clear();
+                outfitSlotMaskCache.emplace(id, mask);
+            }
+            return mask;
+        }
         ResolvedOutfitChoice ResolveOutfitArmor(
             RE::Actor* actor,
             RE::TESForm* form,
             Slot slot,
             bool requirePlayable,
             std::uint16_t maxLevel,
-            int depth = 0)
+            int depth = 0,
+            bool requireExactSex = false,
+            std::uint32_t forbiddenSlotMask = 0u)
         {
             if (!form || depth > 8) return {};
             if (const auto armor = form->As<RE::TESObjectARMO>()) {
                 if (slot != Slot::kBody && armor->HasPartOf(Slot::kBody)) return {};
+                if (forbiddenSlotMask != 0u && (NPCFix::ActorAccess::GetSlotMaskValue(armor) & forbiddenSlotMask) != 0u) return {};
                 if (config.protectDeviousDevices && IsDeviousDeviceArmor(armor)) return {};
-                return UsableArmorForSlot(actor, armor, slot, !requirePlayable)
+                return UsableArmorForSlot(actor, armor, slot, !requirePlayable, requireExactSex)
                     ? ResolvedOutfitChoice{armor, true}
                     : ResolvedOutfitChoice{};
             }
@@ -559,7 +770,7 @@ namespace VisibilityFixer
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto entryLevel = data[i].level;
                     if (entryLevel <= maxLevel) {
-                        auto found = ResolveOutfitArmor(actor, data[i].form, slot, requirePlayable, maxLevel, depth + 1);
+                        auto found = ResolveOutfitArmor(actor, data[i].form, slot, requirePlayable, maxLevel, depth + 1, requireExactSex, forbiddenSlotMask);
                         if (found.armor) {
                             found.guaranteed = found.guaranteed && listGuaranteed;
                             if (!bestMatch.armor || (found.guaranteed && !bestMatch.guaranteed)
@@ -569,7 +780,7 @@ namespace VisibilityFixer
                             }
                         }
                     } else if (!fallback.armor) {
-                        auto found = ResolveOutfitArmor(actor, data[i].form, slot, requirePlayable, maxLevel, depth + 1);
+                        auto found = ResolveOutfitArmor(actor, data[i].form, slot, requirePlayable, maxLevel, depth + 1, requireExactSex, forbiddenSlotMask);
                         if (found.armor) {
                             found.guaranteed = found.guaranteed && listGuaranteed;
                             fallback = found;
@@ -580,14 +791,21 @@ namespace VisibilityFixer
             }
             return {};
         }
-        ResolvedOutfitChoice OutfitArmorForSlot(RE::Actor* actor, RE::BGSOutfit* outfit, Slot slot)
+        ResolvedOutfitChoice OutfitArmorForSlot(
+            RE::Actor* actor,
+            RE::BGSOutfit* outfit,
+            Slot slot,
+            bool requireExactSex = false,
+            std::uint32_t forbiddenSlotMask = 0u,
+            bool allowNonPlayable = true)
         {
             if (!actor || !outfit) return {};
             const auto actorLevel = std::max<std::uint16_t>(NPCFix::ActorAccess::GetActorLevel(actor), 1u);
             for (const bool requirePlayable : {true, false}) {
+                if (!requirePlayable && !allowNonPlayable) break;
                 ResolvedOutfitChoice fallbackOptional{};
                 for (const auto item : outfit->outfitItems) {
-                    const auto choice = ResolveOutfitArmor(actor, item, slot, requirePlayable, actorLevel);
+                    const auto choice = ResolveOutfitArmor(actor, item, slot, requirePlayable, actorLevel, 0, requireExactSex, forbiddenSlotMask);
                     if (!choice.armor) continue;
                     if (choice.guaranteed) return choice;
                     if (!fallbackOptional.armor) fallbackOptional = choice;
@@ -618,14 +836,13 @@ namespace VisibilityFixer
         {
             out.clear();
             if (!actor) return;
-            const auto skin = GetActorSkin(actor);
             const auto matches = [&](RE::TESObjectARMO* armor) {
-                if (!armor || armor == skin) return false;
+                if (!armor || IsActorSkinArmor(actor, armor)) return false;
                 if (armor->HasPartOf(Slot::kBody)) return true;
                 if (wantHandsAndFeet && (armor->HasPartOf(Slot::kHands) || armor->HasPartOf(Slot::kFeet))) return true;
                 if (wantHead && armor->HasPartOf(Slot::kHead)) return true;
                 if (wantModular && (IsModularChestArmor(armor) || IsModularPelvisArmor(armor))) return true;
-                if (wantDevious && IsHeavyBondageArmor(armor)) return true;
+                if (wantDevious && IsDeviousDeviceArmor(armor)) return true;
                 return false;
             };
             const auto findOrCreate = [&](RE::TESObjectARMO* armor) -> ArmorInventoryItem& {
@@ -679,13 +896,16 @@ namespace VisibilityFixer
                 const auto& [count, entry] = value;
                 const auto armor = form ? form->As<RE::TESObjectARMO>() : nullptr;
                 if (!armor || count <= 0 || !entry) continue;
-                ArmorInventoryItem row{armor, count, 0, entry->IsWorn(), false};
+                ArmorInventoryItem row{armor, count, 0, false, false};
                 if (IsSanePointer(entry->extraLists)) {
                     for (auto* xList : *entry->extraLists) {
                         if (!IsSanePointer(xList)) continue;
                         const bool isBlocked = xList->HasType(RE::ExtraDataType::kCannotWear);
                         const bool isWorn = xList->HasType(RE::ExtraDataType::kWorn) || xList->HasType(RE::ExtraDataType::kWornLeft);
-                        if (isWorn && isBlocked) row.wornLocked = true;
+                        if (isWorn) {
+                            row.worn = true;
+                            if (isBlocked) row.wornLocked = true;
+                        }
                         if (isBlocked) row.blockedCount += NPCFix::ActorAccess::GetExtraListCount(xList);
                     }
                 }
@@ -710,9 +930,10 @@ namespace VisibilityFixer
                     const bool isWorn = xList->HasType(RE::ExtraDataType::kWorn) || xList->HasType(RE::ExtraDataType::kWornLeft);
                     if (isBlocked) hasBlocked = true;
                     if (isWorn && !wornMatch) wornMatch = xList;
-                    if (!isBlocked && !unblockedMatch) unblockedMatch = xList;
+                    if (!isWorn && !isBlocked && !unblockedMatch) unblockedMatch = xList;
                 }
-                if (wantWorn) return (validCount > 1 && wornMatch) ? wornMatch : nullptr;
+                (void)validCount;
+                if (wantWorn) return wornMatch;
                 return hasBlocked ? unblockedMatch : nullptr;
             }
             return nullptr;
@@ -841,9 +1062,21 @@ namespace VisibilityFixer
             bool usableFeetArmor{};
             bool hasFeetClone{};
             bool legitInvisible{};
+            std::uint32_t chestPrimaryForm{};
+            std::uint32_t chestSecondaryForm{};
+            std::uint32_t pelvisPrimaryForm{};
+            std::uint32_t pelvisSecondaryForm{};
+            bool chestPrimaryOccupiedByOther{};
+            bool chestSecondaryOccupiedByOther{};
+            bool hasValidChestClone{};
+            bool pelvisPrimaryOccupiedByOther{};
+            bool pelvisSecondaryOccupiedByOther{};
+            bool hasValidPelvisClone{};
             bool headCoveredByHelmet{};
             bool sleeping{};
             bool needsHandsOrFeetCheck{};
+            bool needsModularPelvisCheck{};
+            bool hasDetachedNode{};
             float alpha{1.0f};
         };
 
@@ -856,9 +1089,17 @@ namespace VisibilityFixer
                 probe.snapshot.missingFace,
                 probe.snapshot.hasBodyArmor,
                 probe.snapshot.hasBodyClone,
+                probe.hasHandsClone,
+                probe.hasFeetClone,
+                probe.hasValidChestClone,
+                probe.hasValidPelvisClone,
                 probe.snapshot.bodyItemForm,
                 probe.snapshot.handsItemForm,
                 probe.snapshot.feetItemForm,
+                probe.chestPrimaryForm,
+                probe.chestSecondaryForm,
+                probe.pelvisPrimaryForm,
+                probe.pelvisSecondaryForm,
                 probe.snapshot.refreshMask,
                 probe.snapshot.brokenPartMask
             };
@@ -913,6 +1154,7 @@ namespace VisibilityFixer
                     probe.snapshot.missingFace = probe.base->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kFace) != nullptr;
                 } else if (config.AllowModels(false) && !probe.headCoveredByHelmet) {
                     const auto faceVis = NPCFix::ActorAccess::InspectSubtreeVisibility(faceNode, kMinValidNodeScale);
+                    if (!faceNode->parent) probe.hasDetachedNode = true;
                     if (!faceNode->parent || IsZeroScale(faceNode) || faceVis.AllGeometriesZeroScale()
                         || NPCFix::ActorAccess::HasCollapsedAncestorBone(faceNode, root, kMinValidNodeScale)) {
                         probe.snapshot.refreshMask |= FixPolicy::RefreshReason::DetachedOrZeroScale;
@@ -924,7 +1166,7 @@ namespace VisibilityFixer
             }
 
             if (!probe.biped) {
-                if (config.AllowModels(dead)) {
+                if (config.AllowModels(dead) && (!dead || config.useDeep3DReset)) {
                     probe.snapshot.refreshMask |= FixPolicy::RefreshReason::MissingBiped;
                 }
                 return probe;
@@ -938,7 +1180,8 @@ namespace VisibilityFixer
                 const bool isSkinItem = itemArmor && itemArmor == probe.skin;
                 // Non-skin multi-slot armors (e.g. robes covering body+hands, gauntlets covering hands+forearms)
                 // store their rendered partClone on their primary slot only; skin keeps separate body/hands/feet addons.
-                const bool allowItemOnlyMatch = !isSkinItem && (check.isSecondarySlot || (itemArmor && itemArmor->HasPartOf(Slot::kBody) && !check.isBody));
+                const bool allowItemOnlyMatch = !isSkinItem && (check.isSecondarySlot
+                    || (itemArmor && !check.isBody && (itemArmor->HasPartOf(Slot::kBody) || IsModularChestArmor(itemArmor) || IsModularPelvisArmor(itemArmor))));
                 const bool clonePresentHere = (obj.partClone != nullptr);
                 const bool clonePresentShared = !clonePresentHere
                     && HasActiveCloneForAddonInBiped(probe.biped, check.objectIndex, obj.item, obj.addon, obj.part, allowItemOnlyMatch);
@@ -984,6 +1227,7 @@ namespace VisibilityFixer
                     }
                 } else {
                     const auto vis = NPCFix::ActorAccess::InspectSubtreeVisibility(obj.partClone.get(), kMinValidNodeScale);
+                    if (!obj.partClone->parent) probe.hasDetachedNode = true;
                     if (!obj.partClone->parent || IsZeroScale(obj.partClone.get()) || vis.AllGeometriesZeroScale()
                         || NPCFix::ActorAccess::HasCollapsedAncestorBone(obj.partClone.get(), root, kMinValidNodeScale)) {
                         probe.snapshot.brokenPartMask |= check.bit;
@@ -1005,6 +1249,63 @@ namespace VisibilityFixer
                     probe.needsHandsOrFeetCheck = true;
                 } else if (!probe.sleeping && ((!probe.usableHandsArmor && !bodyCoversHands) || (!probe.usableFeetArmor && !bodyCoversFeet))) {
                     probe.needsHandsOrFeetCheck = true;
+                }
+            }
+
+            if (config.respectModularOutfits && !dead) {
+                auto inspectModularBipedSlot = [&](std::size_t idx, Slot slot, std::uint32_t& outForm, bool* outOccupiedByOther, bool* outValidClone) {
+                    if (idx >= RE::BIPED_OBJECTS::kTotal) return;
+                    const auto& obj = probe.biped->objects[idx];
+                    if (!obj.item || IsActorSkinArmor(actor, obj.item)) {
+                        outForm = 0u;
+                        return;
+                    }
+                    outForm = obj.item->GetFormID();
+                    auto* itemArmor = obj.item->As<RE::TESObjectARMO>();
+                    const bool isDD = config.protectDeviousDevices && itemArmor && IsDeviousDeviceArmor(itemArmor);
+                    const bool playableModular = itemArmor && !isDD
+                        && !itemArmor->HasPartOf(Slot::kBody)
+                        && NPCFix::ActorAccess::IsPlayable(itemArmor)
+                        && UsableArmorForSlot(actor, itemArmor, slot, false, true);
+                    if (!playableModular) {
+                        if (outOccupiedByOther) *outOccupiedByOther = true;
+                        return;
+                    }
+                    auto* activeClone = obj.partClone ? obj.partClone.get()
+                        : FindActiveCloneForAddonInBiped(probe.biped, static_cast<RE::BIPED_OBJECTS::BIPED_OBJECT>(idx), obj.item, obj.addon, obj.part, true);
+                    if (activeClone && outValidClone) *outValidClone = true;
+                    if (activeClone && config.AllowModels(false)) {
+                        const auto vis = NPCFix::ActorAccess::InspectSubtreeVisibility(activeClone, kMinValidNodeScale);
+                        if (!activeClone->parent) probe.hasDetachedNode = true;
+                        if (!activeClone->parent || IsZeroScale(activeClone) || vis.AllGeometriesZeroScale()
+                            || NPCFix::ActorAccess::HasCollapsedAncestorBone(activeClone, root, kMinValidNodeScale)) {
+                            probe.snapshot.refreshMask |= FixPolicy::RefreshReason::DetachedOrZeroScale;
+                        }
+                        if (!probe.legitInvisible && (NPCFix::ActorAccess::IsNodeCulled(activeClone) || vis.AllGeometriesCulled()
+                            || NPCFix::ActorAccess::HasCulledAncestorNode(activeClone, root))) {
+                            probe.snapshot.refreshMask |= FixPolicy::RefreshReason::CulledNode;
+                        }
+                    }
+                };
+                bool valid46 = false, valid56 = false;
+                inspectModularBipedSlot(kModChestPrimaryIndex, kModChestPrimarySlot, probe.chestPrimaryForm, &probe.chestPrimaryOccupiedByOther, &valid46);
+                inspectModularBipedSlot(kModChestSecondaryIndex, kModChestSecondarySlot, probe.chestSecondaryForm, &probe.chestSecondaryOccupiedByOther, &valid56);
+                probe.hasValidChestClone = valid46 || valid56;
+                bool valid49 = false, valid52 = false;
+                inspectModularBipedSlot(kModPelvisPrimaryIndex, kModPelvisPrimarySlot, probe.pelvisPrimaryForm, &probe.pelvisPrimaryOccupiedByOther, &valid49);
+                inspectModularBipedSlot(kModPelvisSecondaryIndex, kModPelvisSecondarySlot, probe.pelvisSecondaryForm, &probe.pelvisSecondaryOccupiedByOther, &valid52);
+                probe.hasValidPelvisClone = valid49 || valid52;
+
+                const bool chestDesynced =
+                    (probe.chestPrimaryForm != 0u && !probe.chestPrimaryOccupiedByOther && !valid46)
+                    || (probe.chestSecondaryForm != 0u && !probe.chestSecondaryOccupiedByOther && !valid56);
+                const bool bodyCoversPelvis = probe.usableBodyArmor
+                    && (probe.bodyArmor->HasPartOf(kModPelvisPrimarySlot) || probe.bodyArmor->HasPartOf(kModPelvisSecondarySlot));
+                const bool slot52NeedsCheck = !valid52 && !probe.pelvisSecondaryOccupiedByOther;
+                const bool slot49NeedsCheck = !probe.hasValidPelvisClone && !probe.pelvisPrimaryOccupiedByOther;
+                if (config.AllowClothing(dead)
+                    && (chestDesynced || (!probe.sleeping && !bodyCoversPelvis && (slot52NeedsCheck || slot49NeedsCheck)))) {
+                    probe.needsModularPelvisCheck = true;
                 }
             }
 
@@ -1030,6 +1331,12 @@ namespace VisibilityFixer
             bool bodyCoversFeet{};
             bool sleeping{};
             bool follower{};
+            bool usingFurniture{};
+            bool hasDetachedNode{};
+            std::uint32_t bipedPelvis49Form{};
+            std::uint32_t bipedPelvis52Form{};
+            bool pelvis49Blocked{};
+            bool pelvis52Blocked{};
             float alpha{1.0f};
 
             bool refresh() const { return refreshMask != FixPolicy::RefreshReason::None; }
@@ -1051,12 +1358,19 @@ namespace VisibilityFixer
             result.headCovered = probe.headCoveredByHelmet;
             result.sleeping = probe.sleeping;
             result.follower = IsFollowerActor(actor);
+            result.usingFurniture = !probe.snapshot.dead && NPCFix::ActorAccess::IsUsingFurniture(actor, RE::SIT_SLEEP_STATE::kNormal);
+            result.hasDetachedNode = probe.hasDetachedNode;
+            result.bipedPelvis49Form = probe.pelvisPrimaryForm;
+            result.bipedPelvis52Form = probe.pelvisSecondaryForm;
+            result.pelvis49Blocked = probe.pelvisPrimaryOccupiedByOther;
+            result.pelvis52Blocked = probe.pelvisSecondaryOccupiedByOther;
             result.alpha = probe.alpha;
             const bool dead = probe.snapshot.dead;
 
             if (!probe.snapshot.hasRoot) {
                 const float maxDistSq = dead ? kMissing3DDeadMaxDistSq : kMissing3DLivingMaxDistSq;
-                if (config.AllowModels(dead) && (diagnostic || bypassDistance || IsWithinDistanceSq(actor, maxDistSq))) {
+                const bool canReloadThisActor = !dead || config.useDeep3DReset;
+                if (config.AllowModels(dead) && (diagnostic || (canReloadThisActor && (bypassDistance || IsWithinDistanceSq(actor, maxDistSq))))) {
                     result.refreshMask |= FixPolicy::RefreshReason::Missing3D;
                 }
                 result.snapshot.refreshMask = result.refreshMask;
@@ -1070,6 +1384,13 @@ namespace VisibilityFixer
             const bool fixHandsAndFeet = config.AllowHandsAndFeet(dead);
             const bool allowModels = config.AllowModels(dead);
             if (!fixClothing && !missingHead && !allowModels) return result;
+            // Dead corpses with bDressCorpses=0 need only root/model checks (already done in ProbeActorState);
+            // skip inventory scans and never unequip armor on gore/dismembered corpses.
+            if (dead && !fixClothing && !diagnostic) {
+                result.usedInventory = false;
+                result.snapshot.refreshMask = result.refreshMask;
+                return result;
+            }
 
             const auto actorHandle = actor->GetHandle();
             const auto actorKey = actorHandle ? actorHandle.native_handle() : 0u;
@@ -1091,7 +1412,7 @@ namespace VisibilityFixer
                 probe.snapshot.hasBodyClone,
                 missingHead,
                 result.refreshMask != FixPolicy::RefreshReason::None,
-                probe.needsHandsOrFeetCheck
+                probe.needsHandsOrFeetCheck || probe.needsModularPelvisCheck
             };
             if (!FixPolicy::ShouldRunFullInventory(invDecision)) {
                 result.usedInventory = false;
@@ -1100,8 +1421,8 @@ namespace VisibilityFixer
             }
 
             result.usedInventory = true;
-            std::vector<ArmorInventoryItem> inventory;
-            inventory.reserve(8);
+            static std::vector<ArmorInventoryItem> inventory;
+            if (inventory.capacity() < 16) inventory.reserve(16);
             CollectRelevantArmor(actor, fixHandsAndFeet, missingHead, config.respectModularOutfits, config.protectDeviousDevices, inventory);
 
             RE::TESObjectARMO* wornBody{};
@@ -1113,7 +1434,20 @@ namespace VisibilityFixer
             bool headCovered = probe.headCoveredByHelmet;
             bool wornModularChest = false;
             bool wornModularPelvis = false;
+            bool wornPelvis49 = false;
+            bool wornPelvis52 = false;
+            bool hasUnwornModularChest = false;
+            bool hasUnwornModularPelvis = false;
+            bool hasUnwornPelvis52 = false;
+            bool hasUnwornHands = false;
+            bool hasUnwornFeet = false;
+            RE::TESObjectARMO* wornModularChestArmor{};
+            RE::TESObjectARMO* wornModularPelvisArmor{};
             bool handsLockedByBondage = false;
+            bool pelvisLockedByDD = false;
+            bool chestLockedByDD = false;
+            std::uint32_t ddWornSlotMask = 0u;
+            std::uint32_t wornNonPlayableSlotMask = 0u;
 
             for (const auto& item : inventory) {
                 const auto armor = item.armor;
@@ -1121,33 +1455,71 @@ namespace VisibilityFixer
                 const bool isBody = armor->HasPartOf(Slot::kBody);
                 const bool isHands = !isBody && armor->HasPartOf(Slot::kHands);
                 const bool isFeet = !isBody && armor->HasPartOf(Slot::kFeet);
+                const bool isModChest = !isBody && IsModularChestArmor(armor);
+                const bool isModPelvis = !isBody && IsModularPelvisArmor(armor);
                 const bool playable = NPCFix::ActorAccess::IsPlayable(armor);
                 const bool isDD = config.protectDeviousDevices && IsDeviousDeviceArmor(armor);
 
-                if (diagnostic && (isBody || isHands || isFeet)) {
-                    logger::info("NPC {:08X}: armor {:08X} (body={}, hands={}, feet={}, slots=0x{:08X}), count={}, blocked={}, worn={}, playable={}, dd={}, usable={}/{}/{}",
-                        actor->GetFormID(), armor->GetFormID(), isBody, isHands, isFeet,
+                if (diagnostic && (isBody || isHands || isFeet || isModChest || isModPelvis)) {
+                    const bool usableModC = isModChest && (UsableArmorForSlot(actor, armor, kModChestPrimarySlot, false, true)
+                        || UsableArmorForSlot(actor, armor, kModChestSecondarySlot, false, true));
+                    const bool usableModP = isModPelvis && (UsableArmorForSlot(actor, armor, kModPelvisPrimarySlot, false, true)
+                        || UsableArmorForSlot(actor, armor, kModPelvisSecondarySlot, false, true));
+                    logger::info("NPC {:08X}: armor {:08X} (body={}, hands={}, feet={}, modC={}, modP={}, slots=0x{:08X}), count={}, blocked={}, worn={}, playable={}, dd={}, usable={}/{}/{}/{}/{}",
+                        actor->GetFormID(), armor->GetFormID(), isBody, isHands, isFeet, isModChest, isModPelvis,
                         NPCFix::ActorAccess::GetSlotMaskValue(armor),
                         item.count, item.blockedCount, item.worn, playable, isDD,
                         isBody ? UsableArmorForSlot(actor, armor, Slot::kBody) : false,
                         isHands ? UsableArmorForSlot(actor, armor, Slot::kHands) : false,
-                        isFeet ? UsableArmorForSlot(actor, armor, Slot::kFeet) : false);
+                        isFeet ? UsableArmorForSlot(actor, armor, Slot::kFeet) : false,
+                        usableModC,
+                        usableModP);
                 }
-                if (!item.worn) continue;
+                if (!item.worn) {
+                    if (!isDD) {
+                        if (isHands) hasUnwornHands = true;
+                        if (isFeet) hasUnwornFeet = true;
+                        if (playable) {
+                            if (isModChest) hasUnwornModularChest = true;
+                            if (isModPelvis) {
+                                hasUnwornModularPelvis = true;
+                                if (armor->HasPartOf(kModPelvisSecondarySlot)) hasUnwornPelvis52 = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
 
-                if (config.protectDeviousDevices && IsHeavyBondageArmor(armor)) {
-                    handsLockedByBondage = true;
+                if (isDD) {
+                    ddWornSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(armor);
+                    if (IsHeavyBondageArmor(armor)) handsLockedByBondage = true;
+                    if (IsPelvisDeviousDeviceArmor(armor)) pelvisLockedByDD = true;
+                    if (IsChestDeviousDeviceArmor(armor)) chestLockedByDD = true;
+                } else if (!playable && !isBody) {
+                    // Track worn non-playable inventory items (e.g. male SOS/TNG schlong on Slot 52)
+                    // without letting non-inventory female skin/genital overlays block bikini bottoms.
+                    wornNonPlayableSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(armor);
                 }
                 if (config.respectModularOutfits && playable && !isDD) {
-                    if (IsModularChestArmor(armor)
-                        && (UsableArmorForSlot(actor, armor, kModChestPrimarySlot, false)
-                            || UsableArmorForSlot(actor, armor, kModChestSecondarySlot, false))) {
+                    if (isModChest
+                        && (UsableArmorForSlot(actor, armor, kModChestPrimarySlot, false, true)
+                            || UsableArmorForSlot(actor, armor, kModChestSecondarySlot, false, true))) {
                         wornModularChest = true;
+                        if (!wornModularChestArmor || IsBetterFallbackArmor(armor, wornModularChestArmor)) {
+                            wornModularChestArmor = armor;
+                        }
                     }
-                    if (IsModularPelvisArmor(armor)
-                        && (UsableArmorForSlot(actor, armor, kModPelvisPrimarySlot, false)
-                            || UsableArmorForSlot(actor, armor, kModPelvisSecondarySlot, false))) {
-                        wornModularPelvis = true;
+                    if (isModPelvis) {
+                        const bool usable49 = UsableArmorForSlot(actor, armor, kModPelvisPrimarySlot, false, true);
+                        const bool usable52 = UsableArmorForSlot(actor, armor, kModPelvisSecondarySlot, false, true);
+                        if (usable49 || usable52) {
+                            wornModularPelvis = true;
+                            if (usable49) wornPelvis49 = true;
+                            if (usable52) wornPelvis52 = true;
+                            if (!wornModularPelvisArmor || IsBetterFallbackArmor(armor, wornModularPelvisArmor)) {
+                                wornModularPelvisArmor = armor;
+                            }
+                        }
                     }
                 }
 
@@ -1195,7 +1567,9 @@ namespace VisibilityFixer
             }
 
             result.headCovered = headCovered;
-            result.modularOutfitDetected = config.respectModularOutfits && wornModularChest && wornModularPelvis;
+            result.modularOutfitDetected = config.respectModularOutfits
+                && ((wornModularChest && (wornModularPelvis || pelvisLockedByDD))
+                    || (wornModularPelvis && chestLockedByDD));
 
             if (missingHead && !headCovered && allowModels) {
                 result.refreshMask |= FixPolicy::RefreshReason::MissingFace;
@@ -1209,18 +1583,24 @@ namespace VisibilityFixer
                 }
                 return nullptr;
             };
+            const auto needsMixedCopyUnlock = [&](RE::TESObjectARMO* target) -> bool {
+                if (!allowClearLocked || dead || probe.sleeping || !target || !NPCFix::ActorAccess::IsPlayable(target)) return false;
+                const auto* entry = findInventoryEntry(target);
+                return entry && entry->blockedCount > 0;
+            };
 
-            auto pickInventoryArmor = [&](Slot slot, RE::TESObjectARMO* preferred, RE::BGSOutfit* outfit, bool requirePlayableWhenNoPreferred = false) -> RE::TESObjectARMO* {
+            auto pickInventoryArmor = [&](Slot slot, RE::TESObjectARMO* preferred, RE::BGSOutfit* outfit, bool requirePlayableWhenNoPreferred = false, bool requireExactSex = false, std::uint32_t forbiddenSlotMask = 0u, bool allowNonPlayable = true) -> RE::TESObjectARMO* {
                 RE::TESObjectARMO* bestOutfitMatch{};
                 RE::TESObjectARMO* bestPlayable{};
                 RE::TESObjectARMO* bestAny{};
 
                 for (const auto& item : inventory) {
                     const auto armor = item.armor;
-                    if (!armor || !item.HasEquipableInstance()) continue;
+                    if (!armor || item.worn || !item.HasEquipableInstance()) continue;
                     if (slot != Slot::kBody && armor->HasPartOf(Slot::kBody)) continue;
+                    if (forbiddenSlotMask != 0u && (NPCFix::ActorAccess::GetSlotMaskValue(armor) & forbiddenSlotMask) != 0u) continue;
                     if (config.protectDeviousDevices && IsDeviousDeviceArmor(armor)) continue;
-                    if (!UsableArmorForSlot(actor, armor, slot, true)) continue;
+                    if (!UsableArmorForSlot(actor, armor, slot, allowNonPlayable, requireExactSex)) continue;
 
                     if (preferred && armor == preferred) {
                         return armor;
@@ -1242,7 +1622,7 @@ namespace VisibilityFixer
 
             // Recover from leftover ExtraCannotWear (abPreventEquip=true) left on unworn playable non-DD
             // clothing by interrupted strip/scene scripts when the actor is no longer protected.
-            auto pickLockedInventoryArmor = [&](Slot slot, RE::TESObjectARMO* preferred, RE::BGSOutfit* outfit) -> RE::TESObjectARMO* {
+            auto pickLockedInventoryArmor = [&](Slot slot, RE::TESObjectARMO* preferred, RE::BGSOutfit* outfit, bool requireExactSex = false, std::uint32_t forbiddenSlotMask = 0u) -> RE::TESObjectARMO* {
                 if (!allowClearLocked || dead || probe.sleeping) return nullptr;
                 RE::TESObjectARMO* bestOutfitMatch{};
                 RE::TESObjectARMO* bestPlayable{};
@@ -1251,9 +1631,10 @@ namespace VisibilityFixer
                     const auto armor = item.armor;
                     if (!armor || item.count <= 0 || item.worn || item.HasEquipableInstance()) continue;
                     if (slot != Slot::kBody && armor->HasPartOf(Slot::kBody)) continue;
+                    if (forbiddenSlotMask != 0u && (NPCFix::ActorAccess::GetSlotMaskValue(armor) & forbiddenSlotMask) != 0u) continue;
                     if (!NPCFix::ActorAccess::IsPlayable(armor)) continue;
                     if (config.protectDeviousDevices && IsDeviousDeviceArmor(armor)) continue;
-                    if (!UsableArmorForSlot(actor, armor, slot, false)) continue;
+                    if (!UsableArmorForSlot(actor, armor, slot, false, requireExactSex)) continue;
 
                     if (preferred && armor == preferred) {
                         return armor;
@@ -1281,55 +1662,165 @@ namespace VisibilityFixer
                 result.refreshMask |= FixPolicy::RefreshReason::MissingPartClone;
             }
 
+            const auto isInvSlotBlocked = [&](Slot s) {
+                const auto bit = static_cast<std::uint32_t>(s);
+                return ((wornNonPlayableSlotMask | ddWornSlotMask) & bit) != 0u;
+            };
+            const bool chest46Blocked = isInvSlotBlocked(kModChestPrimarySlot);
+            const bool chest56Blocked = isInvSlotBlocked(kModChestSecondarySlot);
+            const bool pelvis49Blocked = isInvSlotBlocked(kModPelvisPrimarySlot);
+            const bool pelvis52Blocked = isInvSlotBlocked(kModPelvisSecondarySlot);
+            result.pelvis49Blocked = pelvis49Blocked;
+            result.pelvis52Blocked = pelvis52Blocked;
+
+            const std::uint8_t activeOutfitMask = GetOutfitSlotMask(activeOutfit);
+            const std::uint8_t combinedOutfitMask = activeOutfitMask
+                | ((activeOutfit != base->defaultOutfit) ? GetOutfitSlotMask(base->defaultOutfit) : 0u);
+
+            auto resolveModularSlot = [&](
+                Slot primary,
+                Slot secondary,
+                std::uint8_t outfitMaskBit,
+                bool hasUnwornInInv,
+                bool allowInventory,
+                bool allowSpawnFromOutfit,
+                bool skipPrimarySlot = false,
+                bool skipSecondarySlot = false,
+                bool onlyIfOutfitDefinesSlot = false,
+                std::uint32_t extraForbiddenMask = 0u) -> EquipTask {
+                if (skipPrimarySlot && skipSecondarySlot) return {};
+                const bool outfitHasSlot = (combinedOutfitMask & outfitMaskBit) != 0u;
+                const bool canUseInv = allowInventory && hasUnwornInInv;
+                if (!canUseInv && (!allowSpawnFromOutfit || !outfitHasSlot)) return {};
+                if (onlyIfOutfitDefinesSlot && !outfitHasSlot) return {};
+
+                std::uint32_t forbiddenMask = ddWornSlotMask | wornNonPlayableSlotMask | extraForbiddenMask;
+                if (skipPrimarySlot) forbiddenMask |= static_cast<std::uint32_t>(primary);
+                if (skipSecondarySlot) forbiddenMask |= static_cast<std::uint32_t>(secondary);
+
+                ResolvedOutfitChoice pref{};
+                Slot chosenSlot = primary;
+                if (outfitHasSlot) {
+                    if (!skipPrimarySlot) {
+                        if ((activeOutfitMask & outfitMaskBit) != 0u) {
+                            pref = OutfitArmorForSlot(actor, activeOutfit, primary, true, forbiddenMask, false);
+                        }
+                        if (!pref.armor && activeOutfit != base->defaultOutfit) {
+                            pref = OutfitArmorForSlot(actor, base->defaultOutfit, primary, true, forbiddenMask, false);
+                        }
+                    }
+                    if (!pref.armor && !skipSecondarySlot) {
+                        if ((activeOutfitMask & outfitMaskBit) != 0u) {
+                            pref = OutfitArmorForSlot(actor, activeOutfit, secondary, true, forbiddenMask, false);
+                        }
+                        if (!pref.armor && activeOutfit != base->defaultOutfit) {
+                            pref = OutfitArmorForSlot(actor, base->defaultOutfit, secondary, true, forbiddenMask, false);
+                        }
+                        chosenSlot = secondary;
+                    }
+                }
+                if (onlyIfOutfitDefinesSlot && !pref.armor) return {};
+                if (canUseInv) {
+                    if (!skipPrimarySlot) {
+                        if (auto* invPrimary = pickInventoryArmor(primary, chosenSlot == primary ? pref.armor : nullptr, activeOutfit, true, true, forbiddenMask, false)) {
+                            return {invPrimary, false, false, false, needsMixedCopyUnlock(invPrimary)};
+                        }
+                    }
+                    if (!skipSecondarySlot) {
+                        if (auto* invSecondary = pickInventoryArmor(secondary, chosenSlot == secondary ? pref.armor : nullptr, activeOutfit, true, true, forbiddenMask, false)) {
+                            return {invSecondary, false, false, false, needsMixedCopyUnlock(invSecondary)};
+                        }
+                    }
+                    if (!skipPrimarySlot) {
+                        if (auto* lockedPrimary = pickLockedInventoryArmor(primary, chosenSlot == primary ? pref.armor : nullptr, activeOutfit, true, forbiddenMask)) {
+                            return {lockedPrimary, false, false, false, true};
+                        }
+                    }
+                    if (!skipSecondarySlot) {
+                        if (auto* lockedSecondary = pickLockedInventoryArmor(secondary, chosenSlot == secondary ? pref.armor : nullptr, activeOutfit, true, forbiddenMask)) {
+                            return {lockedSecondary, false, false, false, true};
+                        }
+                    }
+                }
+                if (allowSpawnFromOutfit && pref.armor && pref.guaranteed) {
+                    const auto* found = findInventoryEntry(pref.armor);
+                    const bool hasBlockedOnly = found && found->count > 0 && !found->HasEquipableInstance();
+                    if (!hasBlockedOnly) {
+                        return {pref.armor, !found || found->count <= 0, false, false, false};
+                    }
+                }
+                return {};
+            };
+
             // 1. Body clothing check & inventory/biped desync detection
             if (fixClothing && !result.modularOutfitDetected) {
                 if (!wornBody) {
                     result.snapshot.naked = true;
-                    auto preferredChoice = OutfitArmorForSlot(actor, activeOutfit, Slot::kBody);
-                    if (!preferredChoice.armor && activeOutfit != base->defaultOutfit) {
-                        preferredChoice = OutfitArmorForSlot(actor, base->defaultOutfit, Slot::kBody);
-                    }
-                    if (auto* invArmor = pickInventoryArmor(Slot::kBody, preferredChoice.armor, activeOutfit, false)) {
-                        result.bodyTask = {invArmor, false, false, false, false};
-                    } else if (auto* lockedArmor = pickLockedInventoryArmor(Slot::kBody, preferredChoice.armor, activeOutfit)) {
-                        result.bodyTask = {lockedArmor, false, false, false, true};
-                    } else if (preferredChoice.armor) {
-                        const auto* found = findInventoryEntry(preferredChoice.armor);
-                        const bool hasBlockedOnly = found && found->count > 0 && !found->HasEquipableInstance();
-                        if (!hasBlockedOnly) {
-                            const bool needAdd = !found || found->count <= 0;
-                            result.bodyTask = {preferredChoice.armor, needAdd, false, false, false};
+                    // If the NPC is already wearing one half of a modular 2-piece outfit (e.g. TAWOBA Slot 46/56 top
+                    // or Slot 49/52 bottom), restore the missing modular half first instead of covering it with Slot-32 armor.
+                    bool restoredPartialModular = false;
+                    std::uint32_t wornAccessorySlotMask = 0u;
+                    if (wornHands) wornAccessorySlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornHands);
+                    if (wornFeet) wornAccessorySlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornFeet);
+
+                    if (config.respectModularOutfits && (wornModularChest || wornModularPelvis)) {
+                        std::uint32_t partialModMask = wornAccessorySlotMask;
+                        if (wornModularChestArmor) partialModMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornModularChestArmor);
+                        if (wornModularPelvisArmor) partialModMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornModularPelvisArmor);
+                        if (!wornModularChest && !chestLockedByDD) {
+                            result.modularChestTask = resolveModularSlot(
+                                kModChestPrimarySlot, kModChestSecondarySlot, kOutfitHasModChest, hasUnwornModularChest, true, true,
+                                chest46Blocked, chest56Blocked, false, partialModMask);
+                            if (result.modularChestTask.armor) {
+                                partialModMask |= NPCFix::ActorAccess::GetSlotMaskValue(result.modularChestTask.armor);
+                            }
                         }
-                    } else if (config.respectModularOutfits) {
-                        // Fallback for stripped modular-outfit NPCs (e.g. TAWOBA guards/bandits with no Slot-32 armor):
-                        // restore missing chest (46/56) and pelvis (49/52) pieces from inventory or outfit.
-                        auto resolveModularSlot = [&](Slot primary, Slot secondary) -> EquipTask {
-                            auto pref = OutfitArmorForSlot(actor, activeOutfit, primary);
-                            Slot chosenSlot = primary;
-                            if (!pref.armor) {
-                                pref = OutfitArmorForSlot(actor, activeOutfit, secondary);
-                                chosenSlot = secondary;
+                        const bool chosenChestCoversPelvis = result.modularChestTask.armor
+                            && (result.modularChestTask.armor->HasPartOf(kModPelvisPrimarySlot) || result.modularChestTask.armor->HasPartOf(kModPelvisSecondarySlot));
+                        if (!wornModularPelvis && !pelvisLockedByDD && !chosenChestCoversPelvis) {
+                            result.modularPelvisTask = resolveModularSlot(
+                                kModPelvisSecondarySlot, kModPelvisPrimarySlot, kOutfitHasModPelvis, hasUnwornModularPelvis, true, true,
+                                pelvis52Blocked, pelvis49Blocked, false, partialModMask);
+                        }
+                        restoredPartialModular = result.modularChestTask.Any() || result.modularPelvisTask.Any();
+                    }
+
+                    if (!restoredPartialModular) {
+                        const std::uint32_t bodyForbiddenMask = ddWornSlotMask;
+                        auto preferredChoice = OutfitArmorForSlot(actor, activeOutfit, Slot::kBody, false, bodyForbiddenMask);
+                        if (!preferredChoice.armor && activeOutfit != base->defaultOutfit) {
+                            preferredChoice = OutfitArmorForSlot(actor, base->defaultOutfit, Slot::kBody, false, bodyForbiddenMask);
+                        }
+                        if (auto* invArmor = pickInventoryArmor(Slot::kBody, preferredChoice.armor, activeOutfit, false, false, bodyForbiddenMask)) {
+                            result.bodyTask = {invArmor, false, false, false, needsMixedCopyUnlock(invArmor)};
+                        } else if (auto* lockedArmor = pickLockedInventoryArmor(Slot::kBody, preferredChoice.armor, activeOutfit, false, bodyForbiddenMask)) {
+                            result.bodyTask = {lockedArmor, false, false, false, true};
+                        } else if (preferredChoice.armor) {
+                            const auto* found = findInventoryEntry(preferredChoice.armor);
+                            const bool hasBlockedOnly = found && found->count > 0 && !found->HasEquipableInstance();
+                            if (!hasBlockedOnly) {
+                                const bool needAdd = !found || found->count <= 0;
+                                result.bodyTask = {preferredChoice.armor, needAdd, false, false, false};
                             }
-                            if (auto* invPrimary = pickInventoryArmor(primary, chosenSlot == primary ? pref.armor : nullptr, activeOutfit, true)) {
-                                return {invPrimary, false, false, false};
-                            }
-                            if (auto* invSecondary = pickInventoryArmor(secondary, chosenSlot == secondary ? pref.armor : nullptr, activeOutfit, true)) {
-                                return {invSecondary, false, false, false};
-                            }
-                            if (pref.armor && pref.guaranteed) {
-                                const auto* found = findInventoryEntry(pref.armor);
-                                const bool hasBlockedOnly = found && found->count > 0 && !found->HasEquipableInstance();
-                                if (!hasBlockedOnly) {
-                                    return {pref.armor, !found || found->count <= 0, false, false};
+                        } else if (config.respectModularOutfits) {
+                            // Fallback for completely stripped modular-outfit NPCs (no Slot-32 armor):
+                            // restore missing chest (46/56) and pelvis (49/52) pieces from inventory or outfit.
+                            std::uint32_t strippedModMask = wornAccessorySlotMask;
+                            if (!wornModularChest && !chestLockedByDD) {
+                                result.modularChestTask = resolveModularSlot(
+                                    kModChestPrimarySlot, kModChestSecondarySlot, kOutfitHasModChest, hasUnwornModularChest, true, true,
+                                    chest46Blocked, chest56Blocked, false, strippedModMask);
+                                if (result.modularChestTask.armor) {
+                                    strippedModMask |= NPCFix::ActorAccess::GetSlotMaskValue(result.modularChestTask.armor);
                                 }
                             }
-                            return {};
-                        };
-                        if (!wornModularChest) {
-                            result.modularChestTask = resolveModularSlot(kModChestPrimarySlot, kModChestSecondarySlot);
-                        }
-                        if (!wornModularPelvis) {
-                            result.modularPelvisTask = resolveModularSlot(kModPelvisPrimarySlot, kModPelvisSecondarySlot);
+                            const bool strippedChestCoversPelvis = result.modularChestTask.armor
+                                && (result.modularChestTask.armor->HasPartOf(kModPelvisPrimarySlot) || result.modularChestTask.armor->HasPartOf(kModPelvisSecondarySlot));
+                            if (!wornModularPelvis && !pelvisLockedByDD && !strippedChestCoversPelvis) {
+                                result.modularPelvisTask = resolveModularSlot(
+                                    kModPelvisSecondarySlot, kModPelvisPrimarySlot, kOutfitHasModPelvis, hasUnwornModularPelvis, true, true,
+                                    pelvis52Blocked, pelvis49Blocked, false, strippedModMask);
+                            }
                         }
                     }
                 } else if (biped) {
@@ -1342,26 +1833,117 @@ namespace VisibilityFixer
             }
 
             // 2. Hands & feet restoration (skip if effective body/hands armor occupies the slot or bondage locks hands).
-            // For clothed followers (e.g. NFF Town/Home outfits), do not pull extra backpack gauntlets/boots
-            // unless their active outfit defines that slot; stripped/naked followers still get fully dressed.
+            // Accumulate all occupied slot bits across worn/planned body, modular, and DD pieces so equipping
+            // a secondary piece can never share an auxiliary slot and unequip an already-chosen primary piece.
             const auto effectiveBody = wornBody ? wornBody : result.bodyTask.armor;
+            const auto effectiveModChest = wornModularChestArmor ? wornModularChestArmor : result.modularChestTask.armor;
+            const auto effectiveModPelvis = wornModularPelvisArmor ? wornModularPelvisArmor : result.modularPelvisTask.armor;
+            std::uint32_t occupiedSlotMask = ddWornSlotMask;
+            if (effectiveBody) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(effectiveBody);
+            if (effectiveModChest) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(effectiveModChest);
+            if (effectiveModPelvis) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(effectiveModPelvis);
+            if (wornHands) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornHands);
+            if (wornFeet) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(wornFeet);
+
             const bool bodyCoversHands = effectiveBody && effectiveBody->HasPartOf(Slot::kHands);
             const bool bodyCoversFeet = effectiveBody && effectiveBody->HasPartOf(Slot::kFeet);
             result.bodyCoversHands = bodyCoversHands;
             result.bodyCoversFeet = bodyCoversFeet;
-            const bool isClothedFollower = (wornBody != nullptr || result.modularOutfitDetected) && result.follower;
-            const bool allowSpawnOutfitAccessories = !result.modularOutfitDetected
+            const bool effectiveModularNoBody = !effectiveBody
+                && (result.modularOutfitDetected || wornModularChest || wornModularPelvis
+                    || result.modularChestTask.Any() || result.modularPelvisTask.Any());
+            const bool isClothedFollower = (wornBody != nullptr || result.modularOutfitDetected || wornModularChest || wornModularPelvis) && result.follower;
+            const bool allowSpawnOutfitAccessories = !effectiveModularNoBody
                 && (!wornBody || OutfitContainsArmor(activeOutfit, effectiveBody));
 
-            if (fixHandsAndFeet && !bodyCoversHands && !handsLockedByBondage) {
+            // 1b. Modular pelvis / bikini-bottom restoration (Slot 52 / Slot 49) for Slot-32 bikini tops
+            // (e.g. TAWOBA, TEWOBA, Stormcloak Bikini Armor) and symmetric biped desync recovery on worn modular pieces.
+            auto modularSlotDesynced = [&](RE::TESObjectARMO* wornModArmor, std::size_t idx, Slot slot) {
+                if (!biped || !wornModArmor || idx >= RE::BIPED_OBJECTS::kTotal || !wornModArmor->HasPartOf(slot)) return false;
+                const auto& obj = biped->objects[idx];
+                if (obj.item == nullptr) return true;
+                if (obj.item == wornModArmor) {
+                    const bool hasClone = (obj.partClone != nullptr)
+                        || HasActiveCloneForAddonInBiped(biped, static_cast<RE::BIPED_OBJECTS::BIPED_OBJECT>(idx), obj.item, obj.addon, obj.part, true);
+                    return !hasClone && ArmorHasModelForSlot(actor, wornModArmor, slot, true);
+                }
+                return false;
+            };
+
+            if (fixClothing && config.respectModularOutfits && !dead && wornModularChestArmor && !result.modularChestTask.Any()
+                && biped && !probe.hasValidChestClone && !chestLockedByDD) {
+                if (modularSlotDesynced(wornModularChestArmor, kModChestPrimaryIndex, kModChestPrimarySlot)
+                    || modularSlotDesynced(wornModularChestArmor, kModChestSecondaryIndex, kModChestSecondarySlot)) {
+                    result.modularChestTask = {wornModularChestArmor, false, true, false, false};
+                    result.refreshMask |= FixPolicy::RefreshReason::BipedDesync;
+                }
+            }
+
+            const bool bodyCoversPelvis = effectiveBody
+                && (effectiveBody->HasPartOf(kModPelvisPrimarySlot) || effectiveBody->HasPartOf(kModPelvisSecondarySlot));
+            const bool chestCoversPelvis = effectiveModChest
+                && (effectiveModChest->HasPartOf(kModPelvisPrimarySlot) || effectiveModChest->HasPartOf(kModPelvisSecondarySlot));
+            if (fixClothing && config.respectModularOutfits && !dead && !bodyCoversPelvis && !pelvisLockedByDD && !result.modularPelvisTask.Any()) {
+                if (!wornModularPelvis && !chestCoversPelvis) {
+                    const bool allowUnmatchedInvPelvis = (!probe.sleeping && !isClothedFollower) || wornModularChest || diagnostic;
+                    result.modularPelvisTask = resolveModularSlot(
+                        kModPelvisSecondarySlot,
+                        kModPelvisPrimarySlot,
+                        kOutfitHasModPelvis,
+                        hasUnwornModularPelvis,
+                        true,
+                        allowSpawnOutfitAccessories,
+                        pelvis52Blocked,
+                        pelvis49Blocked,
+                        !allowUnmatchedInvPelvis,
+                        occupiedSlotMask);
+                    if (result.modularPelvisTask.armor) {
+                        occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(result.modularPelvisTask.armor);
+                    }
+                } else if (wornPelvis49 && !wornPelvis52 && !chestCoversPelvis && !pelvis52Blocked && hasUnwornPelvis52) {
+                    // TAWOBA / TEWOBA / Bikini armors often pair a Slot-49 tasset/belt with a Slot-52 bikini bottom:
+                    // restore the missing Slot-52 bottom from inventory without disturbing the worn Slot-49 piece.
+                    const bool allowUnmatchedInvPelvis = (!probe.sleeping && !isClothedFollower) || wornModularChest || diagnostic;
+                    result.modularPelvisTask = resolveModularSlot(
+                        kModPelvisSecondarySlot,
+                        kModPelvisPrimarySlot,
+                        kOutfitHasModPelvis,
+                        hasUnwornPelvis52,
+                        true,
+                        false,
+                        false,
+                        true,
+                        !allowUnmatchedInvPelvis,
+                        occupiedSlotMask);
+                    if (result.modularPelvisTask.armor) {
+                        occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(result.modularPelvisTask.armor);
+                    }
+                } else if (wornModularPelvisArmor && wornModularPelvisArmor != result.modularChestTask.armor && biped && !probe.hasValidPelvisClone) {
+                    if (modularSlotDesynced(wornModularPelvisArmor, kModPelvisSecondaryIndex, kModPelvisSecondarySlot)
+                        || modularSlotDesynced(wornModularPelvisArmor, kModPelvisPrimaryIndex, kModPelvisPrimarySlot)) {
+                        result.modularPelvisTask = {wornModularPelvisArmor, false, true, false, false};
+                        result.refreshMask |= FixPolicy::RefreshReason::BipedDesync;
+                    }
+                }
+            }
+            if (result.modularChestTask.Any() || result.modularPelvisTask.Any()) {
+                result.snapshot.naked = true;
+            }
+
+            const bool handsSlotAlreadyOccupied = !wornHands && ((occupiedSlotMask & static_cast<std::uint32_t>(Slot::kHands)) != 0u);
+            if (fixHandsAndFeet && !bodyCoversHands && !handsLockedByBondage && !handsSlotAlreadyOccupied) {
                 if (!wornHands) {
-                    const auto preferredHands = OutfitArmorForSlot(actor, activeOutfit, Slot::kHands);
-                    const bool checkInvHands = (!probe.sleeping && !isClothedFollower) || preferredHands.armor != nullptr;
+                    const bool outfitMayHaveHands = (activeOutfitMask & kOutfitHasHands) != 0u;
+                    const auto preferredHands = outfitMayHaveHands
+                        ? OutfitArmorForSlot(actor, activeOutfit, Slot::kHands, false, occupiedSlotMask)
+                        : ResolvedOutfitChoice{};
+                    const bool checkInvHands = (hasUnwornHands && ((!probe.sleeping && !isClothedFollower) || preferredHands.armor != nullptr))
+                        || (preferredHands.armor != nullptr && allowSpawnOutfitAccessories && preferredHands.guaranteed);
                     if (checkInvHands) {
-                        if (auto* invHands = pickInventoryArmor(Slot::kHands, preferredHands.armor, activeOutfit, true)) {
+                        if (auto* invHands = pickInventoryArmor(Slot::kHands, preferredHands.armor, activeOutfit, true, false, occupiedSlotMask)) {
                             result.snapshot.missingHands = true;
-                            result.handsTask = {invHands, false, false, false, false};
-                        } else if (auto* lockedHands = pickLockedInventoryArmor(Slot::kHands, preferredHands.armor, activeOutfit)) {
+                            result.handsTask = {invHands, false, false, false, needsMixedCopyUnlock(invHands)};
+                        } else if (auto* lockedHands = pickLockedInventoryArmor(Slot::kHands, preferredHands.armor, activeOutfit, false, occupiedSlotMask)) {
                             result.snapshot.missingHands = true;
                             result.handsTask = {lockedHands, false, false, false, true};
                         } else if (preferredHands.armor && allowSpawnOutfitAccessories && preferredHands.guaranteed) {
@@ -1384,17 +1966,23 @@ namespace VisibilityFixer
             }
 
             const auto effectiveHands = wornHands ? wornHands : result.handsTask.armor;
+            if (effectiveHands) occupiedSlotMask |= NPCFix::ActorAccess::GetSlotMaskValue(effectiveHands);
             const bool handsCoversFeet = effectiveHands && effectiveHands->HasPartOf(Slot::kFeet);
+            const bool feetSlotAlreadyOccupied = !wornFeet && ((occupiedSlotMask & static_cast<std::uint32_t>(Slot::kFeet)) != 0u);
 
-            if (fixHandsAndFeet && !bodyCoversFeet && !handsCoversFeet) {
+            if (fixHandsAndFeet && !bodyCoversFeet && !handsCoversFeet && !feetSlotAlreadyOccupied) {
                 if (!wornFeet) {
-                    const auto preferredFeet = OutfitArmorForSlot(actor, activeOutfit, Slot::kFeet);
-                    const bool checkInvFeet = (!probe.sleeping && !isClothedFollower) || preferredFeet.armor != nullptr;
+                    const bool outfitMayHaveFeet = (activeOutfitMask & kOutfitHasFeet) != 0u;
+                    const auto preferredFeet = outfitMayHaveFeet
+                        ? OutfitArmorForSlot(actor, activeOutfit, Slot::kFeet, false, occupiedSlotMask)
+                        : ResolvedOutfitChoice{};
+                    const bool checkInvFeet = (hasUnwornFeet && ((!probe.sleeping && !isClothedFollower) || preferredFeet.armor != nullptr))
+                        || (preferredFeet.armor != nullptr && allowSpawnOutfitAccessories && preferredFeet.guaranteed);
                     if (checkInvFeet) {
-                        if (auto* invFeet = pickInventoryArmor(Slot::kFeet, preferredFeet.armor, activeOutfit, true)) {
+                        if (auto* invFeet = pickInventoryArmor(Slot::kFeet, preferredFeet.armor, activeOutfit, true, false, occupiedSlotMask)) {
                             result.snapshot.missingFeet = true;
-                            result.feetTask = {invFeet, false, false, false, false};
-                        } else if (auto* lockedFeet = pickLockedInventoryArmor(Slot::kFeet, preferredFeet.armor, activeOutfit)) {
+                            result.feetTask = {invFeet, false, false, false, needsMixedCopyUnlock(invFeet)};
+                        } else if (auto* lockedFeet = pickLockedInventoryArmor(Slot::kFeet, preferredFeet.armor, activeOutfit, false, occupiedSlotMask)) {
                             result.snapshot.missingFeet = true;
                             result.feetTask = {lockedFeet, false, false, false, true};
                         } else if (preferredFeet.armor && allowSpawnOutfitAccessories && preferredFeet.guaranteed) {
@@ -1507,7 +2095,7 @@ namespace VisibilityFixer
                             || (quick.refreshMask & kProbeRefreshMask) != (failureState->lastSnapshot.refreshMask & kProbeRefreshMask);
                         if (!quickChanged) return;
                     }
-                    preInspected = Inspect(actor, false, false, false);
+                    preInspected = Inspect(actor, false, false, false, true);
                     if (!repairs.EvaluateStateChangeDuringBackoff(key, preInspected->snapshot)) {
                         return;
                     }
@@ -1530,16 +2118,21 @@ namespace VisibilityFixer
                 logger::info("NPC {:08X}: slow discovery inspection {:.1f} ms", actor->GetFormID(), elapsed * 1000);
             }
             if (force) {
-                logger::info("NPC {:08X}: manual inspection: state={}, alpha={:.2f}, sleep={}, follower={}, bodyCoversH/F={}/{}, headCovered={}, modular={}, brokenSlots={}, refresh={} ({}), broken={:08X}/{:08X}/{:08X}, body={:08X} (add={}, desync={}, unlock={}), mod={:08X}/{:08X}, hands={:08X} (add={}, desync={}, unlock={}), feet={:08X} (add={}, desync={}, unlock={}), usedInventory={}",
+                logger::info("NPC {:08X}: manual inspection: state={}, alpha={:.2f}, sleep={}, furn={}, follower={}, bodyCoversH/F={}/{}, headCovered={}, modular={}, biped49/52={:08X}/{:08X} (blk={}/{}), brokenSlots={}, refresh={} ({}), broken={:08X}/{:08X}/{:08X}, body={:08X} (add={}, desync={}, unlock={}), mod={:08X}/{:08X}, hands={:08X} (add={}, desync={}, unlock={}), feet={:08X} (add={}, desync={}, unlock={}), usedInventory={}",
                     actor->GetFormID(),
                     state.snapshot.Describe(),
                     state.alpha,
                     state.sleeping,
+                    state.usingFurniture,
                     state.follower,
                     state.bodyCoversHands,
                     state.bodyCoversFeet,
                     state.headCovered,
                     state.modularOutfitDetected,
+                    state.bipedPelvis49Form,
+                    state.bipedPelvis52Form,
+                    state.pelvis49Blocked,
+                    state.pelvis52Blocked,
                     DescribeBrokenPartMask(state.snapshot.brokenPartMask),
                     state.refresh(),
                     FixPolicy::RefreshReason::Describe(state.refreshMask),
@@ -1554,6 +2147,9 @@ namespace VisibilityFixer
                     state.usedInventory);
             }
             QueueActorFromInspection(actor, handle, now, force, state, containerEvent);
+            if (force) {
+                if (auto log = spdlog::default_logger()) log->flush();
+            }
         }
         void ScheduleHandle(std::uint32_t key, const RE::ActorHandle& handle, bool force, bool containerEvent = false)
         {
@@ -1579,12 +2175,15 @@ namespace VisibilityFixer
             const auto baseForm = RE::TESForm::LookupByID(baseID);
             const auto armor = baseForm ? baseForm->As<RE::TESObjectARMO>() : nullptr;
             if (!armor) return false;
-            if (armor->HasPartOf(Slot::kBody) || armor->HasPartOf(Slot::kHands) || armor->HasPartOf(Slot::kFeet)) return true;
-            return config.respectModularOutfits && (IsModularChestArmor(armor) || IsModularPelvisArmor(armor));
+            if (armor->HasPartOf(Slot::kBody) || armor->HasPartOf(Slot::kHands)
+                || armor->HasPartOf(Slot::kFeet) || armor->HasPartOf(Slot::kHead)) return true;
+            if (config.respectModularOutfits && (IsModularChestArmor(armor) || IsModularPelvisArmor(armor))) return true;
+            return config.protectDeviousDevices && IsDeviousDeviceArmor(armor);
         }
         void DrainSceneEvents(FixPolicy::Session::Token epoch, double now)
         {
-            std::vector<EventInbox::SceneEvent> batch;
+            static std::vector<EventInbox::SceneEvent> batch;
+            batch.clear();
             {
                 std::scoped_lock lock(inbox.mutex);
                 if (inbox.scene.empty()) return;
@@ -1596,28 +2195,34 @@ namespace VisibilityFixer
                 }
             }
         }
-        void DrainActorEvents(FixPolicy::Session::Token epoch, double deadline)
+        void DrainActorEvents(FixPolicy::Session::Token epoch, double now, double deadline)
         {
+            static std::vector<EventInbox::LoadedEvent> loadedBatch;
+            static std::vector<EventInbox::ContainerEvent> containerBatch;
+            static std::vector<EventInbox::EquipEvent> equipBatch;
+            loadedBatch.clear();
+            containerBatch.clear();
+            equipBatch.clear();
             {
                 std::scoped_lock lock(inbox.mutex);
-                for (const auto& ev : inbox.loaded) {
-                    if (ev.epoch == epoch && pendingLoadedEvents.size() < kMaxLoadedInboxEntries) {
-                        pendingLoadedEvents.push_back(ev);
-                    }
+                loadedBatch.swap(inbox.loaded);
+                containerBatch.swap(inbox.container);
+                equipBatch.swap(inbox.equip);
+            }
+            for (const auto& ev : loadedBatch) {
+                if (ev.epoch != epoch || pendingLoadedRaw.size() >= kMaxLoadedInboxEntries) continue;
+                if (!pendingLoadedRaw.empty() && pendingLoadedRaw.back().formID == ev.formID) continue;
+                pendingLoadedRaw.push_back(ev);
+            }
+            for (const auto& ev : containerBatch) {
+                if (ev.epoch == epoch && pendingContainerEvents.size() < kMaxInboxEntries) {
+                    pendingContainerEvents.push_back(ev);
                 }
-                inbox.loaded.clear();
-                for (const auto& ev : inbox.container) {
-                    if (ev.epoch == epoch && pendingContainerEvents.size() < kMaxInboxEntries) {
-                        pendingContainerEvents.push_back(ev);
-                    }
+            }
+            for (const auto& ev : equipBatch) {
+                if (ev.epoch == epoch && pendingEquipEvents.size() < kMaxInboxEntries) {
+                    pendingEquipEvents.push_back(ev);
                 }
-                inbox.container.clear();
-                for (const auto& ev : inbox.equip) {
-                    if (ev.epoch == epoch && pendingEquipEvents.size() < kMaxInboxEntries) {
-                        pendingEquipEvents.push_back(ev);
-                    }
-                }
-                inbox.equip.clear();
             }
 
             // High-priority equip & container events first (budgeted against frame deadline).
@@ -1631,11 +2236,17 @@ namespace VisibilityFixer
                 if (const auto actor = RE::TESForm::LookupByID<RE::Actor>(ev.actorID); actor && !actor->IsPlayerRef()) {
                     const auto handle = actor->GetHandle();
                     if (!handle) continue;
-                    cleanInventoryCache.erase(handle.native_handle());
-                    if (repairs.IsInFlight(handle.native_handle())) continue;
-                    // On unequip always schedule a check; on equip only invalidate cache unless body clone is missing.
+                    const auto key = handle.native_handle();
+                    cleanInventoryCache.erase(key);
+                    if (repairs.IsInFlight(key)) {
+                        if (!ev.equipped) {
+                            repairs.CoalesceInFlight(key, handle, false);
+                        }
+                        continue;
+                    }
+                    // On unequip always schedule a check; on equip only invalidate cache.
                     if (!ev.equipped) {
-                        ScheduleHandle(handle.native_handle(), handle, false, true);
+                        ScheduleHandle(key, handle, false, true);
                     }
                 }
             }
@@ -1653,19 +2264,40 @@ namespace VisibilityFixer
                     ScheduleActor(RE::TESForm::LookupByID<RE::Actor>(ev.newID), false, true);
                 }
             }
-            // Loaded events include static/clutter references; drain incrementally within frame budget.
-            std::size_t loadedCount = 0;
-            while (!pendingLoadedEvents.empty() && loadedCount < kMaxLoadedDrainedPerFrame && Now() < deadline) {
-                const auto ev = pendingLoadedEvents.front();
-                pendingLoadedEvents.pop_front();
-                ++loadedCount;
+
+            // Filter raw loaded FormIDs immediately so static clutter never stalls real NPCs behind a settle timer.
+            std::size_t rawFiltered = 0;
+            while (!pendingLoadedRaw.empty() && rawFiltered < kMaxLoadedDrainedPerFrame && Now() < deadline) {
+                const auto ev = pendingLoadedRaw.front();
+                pendingLoadedRaw.pop_front();
+                ++rawFiltered;
                 if (ev.epoch != epoch || !ev.formID || ev.formID == kPlayerRefFormID) continue;
                 if (const auto actor = RE::TESForm::LookupByID<RE::Actor>(ev.formID); actor && !actor->IsPlayerRef()) {
                     if (const auto handle = actor->GetHandle()) {
-                        cleanInventoryCache.erase(handle.native_handle());
-                        ScheduleHandle(handle.native_handle(), handle, false, false);
+                        const auto key = handle.native_handle();
+                        cleanInventoryCache.erase(key);
+                        // Erase any prior entry and append at tail so readyAt stays strictly monotonic (no head-of-line blocking).
+                        for (auto it = pendingLoadedActors.begin(); it != pendingLoadedActors.end(); ++it) {
+                            if (it->key == key) {
+                                pendingLoadedActors.erase(it);
+                                break;
+                            }
+                        }
+                        if (pendingLoadedActors.size() < kMaxInboxEntries) {
+                            pendingLoadedActors.push_back({key, handle, now + kLoadedSettleSeconds});
+                        }
                     }
                 }
+            }
+
+            // Drain settled loaded actors whose 3D/FaceGen grace window has elapsed.
+            std::size_t settledCount = 0;
+            while (!pendingLoadedActors.empty() && pendingLoadedActors.front().readyAt <= now
+                && settledCount < 32 && Now() < deadline) {
+                const auto item = pendingLoadedActors.front();
+                pendingLoadedActors.pop_front();
+                ++settledCount;
+                ScheduleHandle(item.key, item.handle, false, false);
             }
         }
 
@@ -1677,6 +2309,9 @@ namespace VisibilityFixer
                     return RE::BSContainer::ForEachResult::kContinue;
                 }
                 if (const auto actor = reference->As<RE::Actor>()) {
+                    if (!actor->IsDead() && !IsInHighProcess(actor)) {
+                        return RE::BSContainer::ForEachResult::kContinue;
+                    }
                     const auto cell = actor->GetParentCell();
                     if (cell && cell->IsAttached()) {
                         if (const auto handle = actor->GetHandle(); handle && !discovery.HasSeen(handle.native_handle())) {
@@ -1713,12 +2348,15 @@ namespace VisibilityFixer
                 bool collected = false;
                 if (const auto processes = RE::ProcessLists::GetSingleton()) {
                     collected = true;
-                    for (const auto& handle : processes->middleHighActorHandles) {
-                        if (!handle || discovery.HasSeen(handle.native_handle())) continue;
-                        if (const auto actor = handle.get(); actor && !actor->IsPlayerRef()) {
-                            const auto cell = actor->GetParentCell();
-                            if (cell && cell->IsAttached()) {
-                                discovery.AcceptCellHandle(handle.native_handle(), handle);
+                    if (discovery.IsForced() || config.fixCorpseModels || config.dressCorpses) {
+                        for (const auto& handle : processes->middleHighActorHandles) {
+                            if (!handle || discovery.HasSeen(handle.native_handle())) continue;
+                            if (const auto actor = handle.get(); actor && !actor->IsPlayerRef()) {
+                                if (!actor->IsDead()) continue;
+                                const auto cell = actor->GetParentCell();
+                                if (cell && cell->IsAttached()) {
+                                    discovery.AcceptCellHandle(handle.native_handle(), handle);
+                                }
                             }
                         }
                     }
@@ -1759,7 +2397,14 @@ namespace VisibilityFixer
             if (root) {
                 touched |= NPCFix::ActorAccess::UncullNode(root);
                 if (IsZeroScale(root)) {
-                    root->local.scale = 1.0f;
+                    float restoreScale = 1.0f;
+                    if constexpr (requires { actor->GetScale(); }) {
+                        const float refScale = actor->GetScale();
+                        if (std::isfinite(refScale) && refScale > 0.1f && refScale <= 3.0f) {
+                            restoreScale = refScale;
+                        }
+                    }
+                    root->local.scale = restoreScale;
                     touched = true;
                     scaleTouched = true;
                 }
@@ -1789,7 +2434,7 @@ namespace VisibilityFixer
                     }
                 }
             }
-            if (const auto biped = actor->GetBiped()) {
+            if (!actor->IsDead()) if (const auto biped = actor->GetBiped()) {
                 for (const auto& check : kCheckedBipedSlots) {
                     if (check.objectIndex >= RE::BIPED_OBJECTS::kTotal) continue;
                     const auto& obj = biped->objects[check.objectIndex];
@@ -1804,6 +2449,42 @@ namespace VisibilityFixer
                         const bool changed = NPCFix::ActorAccess::RepairSubtreeVisibility(obj.partClone.get(), kMinValidNodeScale, fixPartScale);
                         touched |= changed;
                         if (changed && fixPartScale) scaleTouched = true;
+                    }
+                }
+                if (config.respectModularOutfits && !actor->IsDead()) {
+                    constexpr std::array<std::size_t, 4> kModularIndices{
+                        kModChestPrimaryIndex, kModChestSecondaryIndex,
+                        kModPelvisPrimaryIndex, kModPelvisSecondaryIndex
+                    };
+                    std::array<RE::NiAVObject*, 4> visitedClones{};
+                    std::size_t visitedCount = 0;
+                    for (const auto idx : kModularIndices) {
+                        if (idx >= RE::BIPED_OBJECTS::kTotal) continue;
+                        const auto& obj = biped->objects[idx];
+                        if (!obj.item) continue;
+                        auto* itemArmor = obj.item->As<RE::TESObjectARMO>();
+                        if (!itemArmor || itemArmor->HasPartOf(Slot::kBody) || !NPCFix::ActorAccess::IsPlayable(itemArmor)) continue;
+                        if (config.protectDeviousDevices && IsDeviousDeviceArmor(itemArmor)) continue;
+                        auto* activeClone = obj.partClone ? obj.partClone.get()
+                            : FindActiveCloneForAddonInBiped(biped, static_cast<RE::BIPED_OBJECTS::BIPED_OBJECT>(idx), obj.item, obj.addon, obj.part, true);
+                        if (!activeClone) continue;
+                        bool alreadyVisited = false;
+                        for (std::size_t v = 0; v < visitedCount; ++v) {
+                            if (visitedClones[v] == activeClone) { alreadyVisited = true; break; }
+                        }
+                        if (alreadyVisited) continue;
+                        visitedClones[visitedCount++] = activeClone;
+                        const bool ancestorScale = NPCFix::ActorAccess::RepairCollapsedAncestorBones(activeClone, root, kMinValidNodeScale);
+                        touched |= ancestorScale;
+                        scaleTouched |= ancestorScale;
+                        touched |= NPCFix::ActorAccess::UncullAncestorNodes(activeClone, root);
+                        const auto vis = NPCFix::ActorAccess::InspectSubtreeVisibility(activeClone, kMinValidNodeScale);
+                        const bool fixPartScale = IsZeroScale(activeClone) || vis.AllGeometriesZeroScale();
+                        if (NPCFix::ActorAccess::IsNodeCulled(activeClone) || vis.AllGeometriesCulled() || fixPartScale) {
+                            const bool changed = NPCFix::ActorAccess::RepairSubtreeVisibility(activeClone, kMinValidNodeScale, fixPartScale);
+                            touched |= changed;
+                            if (changed && fixPartScale) scaleTouched = true;
+                        }
                     }
                 }
             }
@@ -1834,8 +2515,36 @@ namespace VisibilityFixer
             const auto inspected = Now();
             if (!state.needsAction()) return {};
 
+            const bool dead = actor->IsDead();
+            const bool mounted = !dead && NPCFix::ActorAccess::IsOnMount(actor);
+            const bool restrained = !dead && NPCFix::ActorAccess::IsLifeState(actor, RE::ACTOR_LIFE_STATE::kRestrained);
+            const bool usingFurniture = !dead && NPCFix::ActorAccess::IsUsingFurniture(actor, RE::SIT_SLEEP_STATE::kNormal);
+
+            constexpr std::uint32_t kDeepResetMask =
+                FixPolicy::RefreshReason::Missing3D |
+                FixPolicy::RefreshReason::MissingBiped |
+                FixPolicy::RefreshReason::MissingFace |
+                FixPolicy::RefreshReason::DetachedOrZeroScale;
+            const std::uint32_t preStructuralMask = state.refreshMask
+                & ~(FixPolicy::RefreshReason::BipedDesync
+                    | FixPolicy::RefreshReason::CulledNode
+                    | FixPolicy::RefreshReason::ZeroAlpha
+                    | (!state.hasDetachedNode ? FixPolicy::RefreshReason::DetachedOrZeroScale : 0u));
+            const bool ghostCorpseNeedsReload = dead
+                && (state.refreshMask & (FixPolicy::RefreshReason::Missing3D | FixPolicy::RefreshReason::MissingBiped)) != 0;
+            const bool deepResetSafe = ghostCorpseNeedsReload || (!dead && !mounted && !restrained && !usingFurniture);
+            const bool preNeedsDeep = deepResetSafe && config.useDeep3DReset
+                && (((preStructuralMask & kDeepResetMask) != 0)
+                    || (previousFailures > 0 && (state.hasEquipTask() || state.refresh())));
+            if (preNeedsDeep && now < nextDeepResetAllowed && !forced) {
+                // Defer before modifying equipment so a required DoReset3D is never split from its equip pass.
+                queue.ClearCooldown(key);
+                queue.Add(key, handle, now, forced, config.cooldown, std::max(0.05, nextDeepResetAllowed - now));
+                return {false, false};
+            }
+
             cleanInventoryCache.erase(key);
-            const bool applyEquipImmediately = previousFailures > 0;
+            const bool applyEquipImmediately = previousFailures > 0 || preStructuralMask != FixPolicy::RefreshReason::None;
 
             double addSeconds = 0;
             double equipSeconds = 0;
@@ -1851,9 +2560,13 @@ namespace VisibilityFixer
                         if (task.unequipOnly) {
                             const auto equipStart = Now();
                             auto* wornExtra = ResolveLiveEquipExtraData(actor, task.armor, true);
-                            NPCFix::ActorAccess::UnequipObjectSafe(manager, actor, task.armor, wornExtra, false, false, false, true);
+                            const bool unequipped = NPCFix::ActorAccess::UnequipObjectSafe(manager, actor, task.armor, wornExtra, false, false, false, true);
                             equipSeconds += Now() - equipStart;
-                            equippedAny = true;
+                            if (unequipped) {
+                                equippedAny = true;
+                            } else {
+                                desyncUnequipBlocked = true;
+                            }
                             return;
                         }
                         if (task.addItem) {
@@ -1910,15 +2623,12 @@ namespace VisibilityFixer
             bool usedDeepReset = false;
             double refreshDurationMs = 0.0;
 
-            const bool dead = actor->IsDead();
-            const bool mounted = !dead && NPCFix::ActorAccess::IsOnMount(actor);
-            const bool restrained = !dead && NPCFix::ActorAccess::IsLifeState(actor, RE::ACTOR_LIFE_STATE::kRestrained);
-            const bool usingFurniture = !dead && NPCFix::ActorAccess::IsUsingFurniture(actor, RE::SIT_SLEEP_STATE::kNormal);
-
-            constexpr std::uint32_t kDirectOnlyEligibleMask =
-                FixPolicy::RefreshReason::CulledNode | FixPolicy::RefreshReason::ZeroAlpha;
+            const std::uint32_t directOnlyMask =
+                FixPolicy::RefreshReason::CulledNode
+                | FixPolicy::RefreshReason::ZeroAlpha
+                | (!state.hasDetachedNode ? FixPolicy::RefreshReason::DetachedOrZeroScale : 0u);
             const std::uint32_t structuralMask = state.refreshMask
-                & ~(FixPolicy::RefreshReason::BipedDesync | (directNodeFix ? kDirectOnlyEligibleMask : 0u));
+                & ~(FixPolicy::RefreshReason::BipedDesync | (directNodeFix ? directOnlyMask : 0u));
 
             const bool needModelRebuild = (structuralMask != FixPolicy::RefreshReason::None)
                 || desyncUnequipBlocked
@@ -1932,44 +2642,83 @@ namespace VisibilityFixer
                     }
                 } else {
                     if (needModelRebuild) {
-                        constexpr std::uint32_t kDeepResetMask =
-                            FixPolicy::RefreshReason::Missing3D |
-                            FixPolicy::RefreshReason::MissingBiped |
-                            FixPolicy::RefreshReason::MissingFace |
-                            FixPolicy::RefreshReason::DetachedOrZeroScale;
-
                         // Corpses with Missing3D / MissingBiped have no loaded ragdoll to disrupt,
                         // and Update3DModel() is a no-op when Get3D()==nullptr; allow DoReset3D(false) to reload them.
-                        const bool ghostCorpseNeedsReload = dead
-                            && (state.refreshMask & (FixPolicy::RefreshReason::Missing3D | FixPolicy::RefreshReason::MissingBiped)) != 0;
-                        const bool deepResetSafe = ghostCorpseNeedsReload || (!dead && !mounted && !restrained && !usingFurniture);
-                        const bool deepResetThrottled = now < nextDeepResetAllowed && !forced;
-                        const bool wantsDeep = deepResetSafe && !deepResetThrottled && config.useDeep3DReset
+                        const bool wantsDeep = deepResetSafe && config.useDeep3DReset
                             && ((state.refreshMask & kDeepResetMask) != 0 || desyncUnequipBlocked || previousFailures > 0 || forced);
+                        const bool deepResetThrottled = wantsDeep && now < nextDeepResetAllowed && !forced;
 
+                        if (deepResetThrottled && !equippedAny && !directNodeFix) {
+                            // Defer cleanly until the 0.25s deep-reset spacing window expires instead of
+                            // falling back to a previously-failed Update3DModel() and inflating backoff failures.
+                            queue.ClearCooldown(key);
+                            queue.Add(key, handle, now, forced, config.cooldown, std::max(0.05, nextDeepResetAllowed - now));
+                            return {false, false};
+                        }
+
+                        bool failedDeadDeepReset = false;
                         const auto refreshStart = Now();
-                        if (wantsDeep) {
+                        if (wantsDeep && !deepResetThrottled) {
                             usedDeepReset = NPCFix::ActorAccess::DeepReset3D(actor);
                             if (usedDeepReset) {
                                 nextDeepResetAllowed = Now() + kDeepResetMinSpacingSeconds;
+                                refreshed = true;
+                            } else if (!dead) {
+                                actor->Update3DModel();
+                                refreshed = true;
+                            } else {
+                                failedDeadDeepReset = true;
                             }
-                        } else if (!dead) {
+                        } else if (!dead && (!wantsDeep || previousFailures == 0)) {
                             actor->Update3DModel();
+                            refreshed = true;
                         }
                         const auto refreshFinished = Now();
-                        refreshDurationMs = std::max(0.0, (refreshFinished - refreshStart) * 1000.0);
-                        refreshed = true;
+                        if (refreshed) {
+                            refreshDurationMs = std::max(0.0, (refreshFinished - refreshStart) * 1000.0);
+                        }
+                        if (failedDeadDeepReset) {
+                            if (config.logFixes) {
+                                logger::info("NPC {:08X}: corpse deep 3D reset unavailable (reason={}); backing off",
+                                    actor->GetFormID(), FixPolicy::RefreshReason::Describe(state.refreshMask));
+                            }
+                            repairs.BeginRefresh(
+                                key,
+                                handle,
+                                state.refreshMask,
+                                state.snapshot,
+                                Now(),
+                                FixPolicy::kDefaultVerifyDelay,
+                                0.0,
+                                targetClothingMask);
+                            return {true, false};
+                        }
                     }
 
-                    repairs.BeginRefresh(
-                        key,
-                        handle,
-                        state.refreshMask,
-                        state.snapshot,
-                        Now(),
-                        FixPolicy::kDefaultVerifyDelay,
-                        refreshDurationMs,
-                        targetClothingMask);
+                    if (refreshed || equippedAny || directNodeFix) {
+                        repairs.BeginRefresh(
+                            key,
+                            handle,
+                            state.refreshMask,
+                            state.snapshot,
+                            Now(),
+                            FixPolicy::kDefaultVerifyDelay,
+                            refreshDurationMs,
+                            targetClothingMask);
+                    } else if (dead && needModelRebuild) {
+                        // Dead actor with loaded 3D whose direct node fix had no effect (e.g. gore/FEC shader):
+                        // register verification so exponential backoff prevents 5-second rescan loops.
+                        repairs.BeginRefresh(
+                            key,
+                            handle,
+                            state.refreshMask,
+                            state.snapshot,
+                            Now(),
+                            FixPolicy::kDefaultVerifyDelay,
+                            0.0,
+                            targetClothingMask);
+                        return {true, false};
+                    }
                 }
             }
 
@@ -1984,7 +2733,7 @@ namespace VisibilityFixer
                     ? (usedDeepReset ? "DoReset3D" : "Update3DModel")
                     : (directNodeFix && !equippedAny ? "direct-node" : (applyEquipImmediately ? "equip-sync" : "equip-only"));
                 logger::info(
-                    "NPC {:08X}: repair applied (reason={}, slots={}, method={}, duration={:.3f} ms, directNodeFix={}, broken={}/{}/{}, body={}, hands={}, feet={}, state={}, inspect={:.3f} ms)",
+                    "NPC {:08X}: repair applied (reason={}, slots={}, method={}, duration={:.3f} ms, directNodeFix={}, broken={}/{}/{}, body={}, mod={}/{}, hands={}, feet={}, state={}, inspect={:.3f} ms)",
                     actor->GetFormID(),
                     FixPolicy::RefreshReason::Describe(state.refreshMask),
                     DescribeBrokenPartMask(state.snapshot.brokenPartMask),
@@ -1995,6 +2744,8 @@ namespace VisibilityFixer
                     state.unequipBrokenHandsTask.Any(),
                     state.unequipBrokenFeetTask.Any(),
                     state.bodyTask.Any(),
+                    state.modularChestTask.Any(),
+                    state.modularPelvisTask.Any(),
                     state.handsTask.Any(),
                     state.feetTask.Any(),
                     state.snapshot.Describe(),
@@ -2072,17 +2823,23 @@ namespace VisibilityFixer
         }
         void Update()
         {
-            const auto nextConfig = Settings::GetSingleton().Capture();
-            if (nextConfig.scanInterval != config.scanInterval) nextScan = Now() + nextConfig.scanInterval;
-            if (nextConfig.startupDelay != config.startupDelay) readyAt = startedAt + nextConfig.startupDelay;
-            if (nextConfig.bathingGrace != config.bathingGrace) bathingGuards.AdjustGrace(config.bathingGrace, nextConfig.bathingGrace);
-            if (nextConfig.fixNakedness != config.fixNakedness || nextConfig.fixHandsAndFeet != config.fixHandsAndFeet
-                || nextConfig.respectModularOutfits != config.respectModularOutfits
-                || nextConfig.protectDeviousDevices != config.protectDeviousDevices
-                || nextConfig.dressCorpses != config.dressCorpses || nextConfig.fixCorpseModels != config.fixCorpseModels) {
-                cleanInventoryCache.clear();
+            if (const auto cfgRev = Settings::GetSingleton().Revision(); cfgRev != appliedConfigRevision) {
+                const auto nextConfig = Settings::GetSingleton().Capture();
+                if (nextConfig.scanInterval != config.scanInterval) nextScan = Now() + nextConfig.scanInterval;
+                if (nextConfig.startupDelay != config.startupDelay) readyAt = startedAt + nextConfig.startupDelay;
+                if (nextConfig.bathingGrace != config.bathingGrace) bathingGuards.AdjustGrace(config.bathingGrace, nextConfig.bathingGrace);
+                if (nextConfig.fixNakedness != config.fixNakedness || nextConfig.fixHandsAndFeet != config.fixHandsAndFeet
+                    || nextConfig.respectModularOutfits != config.respectModularOutfits
+                    || nextConfig.protectDeviousDevices != config.protectDeviousDevices
+                    || nextConfig.protectBathingActors != config.protectBathingActors
+                    || nextConfig.useDeep3DReset != config.useDeep3DReset
+                    || nextConfig.ignoreFollowers != config.ignoreFollowers
+                    || nextConfig.dressCorpses != config.dressCorpses || nextConfig.fixCorpseModels != config.fixCorpseModels) {
+                    cleanInventoryCache.clear();
+                }
+                config = nextConfig;
+                appliedConfigRevision = cfgRev;
             }
-            config = nextConfig;
             const auto epoch = session.Capture();
             if (!epoch) return;
             Synchronize(*epoch);
@@ -2092,7 +2849,25 @@ namespace VisibilityFixer
             DrainSceneEvents(*epoch, now);
 
             const auto ui = RE::UI::GetSingleton();
-            if (!ui || ui->GameIsPaused() || ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) return;
+            if (!ui || ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) return;
+            if (ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) {
+                if (acceptLoadEvents.load(std::memory_order_relaxed)) {
+                    acceptLoadEvents.store(false, std::memory_order_relaxed);
+                }
+                inbox.ClearLoaded();
+                pendingLoadedRaw.clear();
+                pendingLoadedActors.clear();
+                wasInLoadingMenu = true;
+                return;
+            }
+            if (ui->GameIsPaused()) return;
+            if (wasInLoadingMenu) {
+                wasInLoadingMenu = false;
+                // Let newly transitioned cells settle briefly, then run a clean HighProcess scan instead of parsing clutter events.
+                if (now >= readyAt && !discovery.IsActive()) {
+                    nextScan = std::min(nextScan, now + 2.0);
+                }
+            }
             if (now < readyAt) return;
 
             if (!acceptLoadEvents.load(std::memory_order_relaxed)) {
@@ -2100,7 +2875,7 @@ namespace VisibilityFixer
             }
 
             const auto deadline = now + kFrameBudgetSeconds;
-            DrainActorEvents(*epoch, deadline);
+            DrainActorEvents(*epoch, now, deadline);
             if (Now() >= deadline || !session.Current(*epoch)) return;
 
             VerifyPendingRepairs(now, deadline, *epoch);
@@ -2124,6 +2899,7 @@ namespace VisibilityFixer
             if (manualScan) {
                 logger::info("Manual scan started");
                 cleanInventoryCache.clear();
+                outfitSlotMaskCache.clear();
                 discovery.Start(true);
             } else if (!discovery.IsActive() && now >= nextScan) {
                 discovery.Start(false);
@@ -2193,15 +2969,21 @@ namespace VisibilityFixer
             {
                 const auto epoch = session.Capture();
                 if (!epoch || !event) return RE::BSEventNotifyControl::kContinue;
-                const auto name = std::string_view(event->eventName.c_str());
+                const char* rawName = event->eventName.c_str();
+                if (!rawName || !*rawName) return RE::BSEventNotifyControl::kContinue;
+                const std::string_view name(rawName);
                 if (name.size() > 96) return RE::BSEventNotifyControl::kContinue;
-                std::string lower(name);
-                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (FixPolicy::Scenes::Recognized(lower)) {
+                std::array<char, 96> lowerBuf{};
+                for (std::size_t i = 0; i < name.size(); ++i) {
+                    lowerBuf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+                }
+                const std::string_view lowerView(lowerBuf.data(), name.size());
+                if (FixPolicy::Scenes::Recognized(lowerView)) {
                     const auto number = event->numArg;
-                    const auto argument = std::string_view(event->strArg.c_str());
+                    const char* rawArg = event->strArg.c_str();
+                    const std::string_view argument = rawArg ? std::string_view(rawArg) : std::string_view{};
                     std::string id = argument.size() <= 24 ? std::string(argument) : std::string{};
-                    inbox.PushScene(*epoch, std::move(lower), std::move(id), number);
+                    inbox.PushScene(*epoch, std::string(lowerView), std::move(id), number);
                 }
                 return RE::BSEventNotifyControl::kContinue;
             }
@@ -2257,7 +3039,7 @@ namespace VisibilityFixer
         if (!session.RequestScan(*epoch)) return false;
         const auto selected = RE::Console::GetSelectedRef();
         const auto actor = selected ? selected->As<RE::Actor>() : nullptr;
-        const auto handle = actor ? actor->GetHandle() : RE::ActorHandle{};
+        const auto handle = (actor && !actor->IsPlayerRef()) ? actor->GetHandle() : RE::ActorHandle{};
         if (handle) Submit(*epoch, [handle] {
             if (const auto target = handle.get()) {
                 logger::info("Manual target {:08X} requested", target->GetFormID());
@@ -2295,6 +3077,7 @@ namespace VisibilityFixer
     {
         static bool installed{};
         if (installed) return true;
+        appliedConfigRevision = Settings::GetSingleton().Revision();
         config = Settings::GetSingleton().Capture();
         const REL::Relocation<std::uintptr_t> site{RELOCATION_ID(35551, 36544), REL::VariantOffset(0x11F, 0x160, 0x11F)};
         if (!MainUpdateHook::Install(site.address())) {
@@ -2326,20 +3109,72 @@ namespace VisibilityFixer
             bathingSpell = data->LookupForm<RE::SpellItem>(0x3D, "Bathing in Skyrim.esp");
             bathingEffects = {data->LookupForm<RE::EffectSetting>(0x2C, "Bathing in Skyrim.esp"),
                               data->LookupForm<RE::EffectSetting>(0x2F, "Bathing in Skyrim.esp")};
+
+            // One-time pointer cache for race and Devious Devices keywords (eliminates runtime string scans).
+            if constexpr (requires(RE::TESObjectARMO* a, RE::TESRace* r, RE::BGSKeyword* k) { a->HasKeyword(k); r->HasKeyword(k); }) {
+                auto addUnique = [](auto& arr, std::size_t& count, RE::BGSKeyword* kw) {
+                    if (!kw || count >= arr.size()) return;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (arr[i] == kw) return;
+                    }
+                    arr[count++] = kw;
+                };
+                const auto& keywords = data->GetFormArray<RE::BGSKeyword>();
+                for (auto* kw : keywords) {
+                    if (!kw) continue;
+                    const char* edid = kw->GetFormEditorID();
+                    if (!edid || !*edid) continue;
+                    const std::string_view sv(edid);
+                    if (EqualCaseInsensitive(sv, "ActorTypeNPC")) cachedKeywords.actorTypeNPC = kw;
+                    else if (EqualCaseInsensitive(sv, "ActorTypeHumanoid")) cachedKeywords.actorTypeHumanoid = kw;
+                    else if (EqualCaseInsensitive(sv, "ActorTypeUndead")) cachedKeywords.actorTypeUndead = kw;
+                    else if (EqualCaseInsensitive(sv, "ActorTypeDaedra")) cachedKeywords.actorTypeDaedra = kw;
+                    else if (EqualCaseInsensitive(sv, "ActorTypeHorse") || EqualCaseInsensitive(sv, "ActorTypeAnimal")
+                        || EqualCaseInsensitive(sv, "ActorTypeCreature") || EqualCaseInsensitive(sv, "ActorTypeDragon")
+                        || EqualCaseInsensitive(sv, "ActorTypeDwarven") || EqualCaseInsensitive(sv, "ActorTypeTroll")
+                        || EqualCaseInsensitive(sv, "ActorTypeGiant") || EqualCaseInsensitive(sv, "ActorTypeFamiliar")) {
+                        addUnique(cachedKeywords.nonHumanoidRaces, cachedKeywords.nonHumanoidCount, kw);
+                    } else if (sv.size() >= 4 && (sv[0] == 'z' || sv[0] == 'Z') && (sv[1] == 'a' || sv[1] == 'A')
+                        && (sv[2] == 'd' || sv[2] == 'D') && sv[3] == '_') {
+                        const bool heavy = EqualCaseInsensitive(sv, "zad_DeviousHeavyBondage")
+                            || EqualCaseInsensitive(sv, "zad_DeviousArmbinder") || EqualCaseInsensitive(sv, "zad_DeviousArmbinderElbow")
+                            || EqualCaseInsensitive(sv, "zad_DeviousYoke") || EqualCaseInsensitive(sv, "zad_DeviousYokeBB")
+                            || EqualCaseInsensitive(sv, "zad_DeviousStraitJacket") || EqualCaseInsensitive(sv, "zad_DeviousPetsuit");
+                        const bool pelvis = EqualCaseInsensitive(sv, "zad_DeviousBelt") || EqualCaseInsensitive(sv, "zad_DeviousChastityBelt")
+                            || EqualCaseInsensitive(sv, "zad_DeviousHarness") || EqualCaseInsensitive(sv, "zad_DeviousSuit")
+                            || EqualCaseInsensitive(sv, "zad_DeviousPlugVaginal") || EqualCaseInsensitive(sv, "zad_DeviousPlugAnal");
+                        const bool chest = EqualCaseInsensitive(sv, "zad_DeviousBra") || EqualCaseInsensitive(sv, "zad_DeviousCorset")
+                            || EqualCaseInsensitive(sv, "zad_DeviousHarness") || EqualCaseInsensitive(sv, "zad_DeviousSuit")
+                            || EqualCaseInsensitive(sv, "zad_DeviousHeavyBondage") || EqualCaseInsensitive(sv, "zad_DeviousStraitJacket")
+                            || EqualCaseInsensitive(sv, "zad_DeviousPetsuit");
+                        const bool anyDD = heavy || pelvis || chest
+                            || EqualCaseInsensitive(sv, "zad_Lockable") || EqualCaseInsensitive(sv, "zad_InventoryDevice")
+                            || EqualCaseInsensitive(sv, "zad_DeviousBoots") || EqualCaseInsensitive(sv, "zad_DeviousGloves")
+                            || EqualCaseInsensitive(sv, "zad_DeviousPiercingsVaginal");
+                        if (anyDD) addUnique(cachedKeywords.ddAny, cachedKeywords.ddAnyCount, kw);
+                        if (heavy) addUnique(cachedKeywords.ddHeavyBondage, cachedKeywords.ddHeavyBondageCount, kw);
+                        if (pelvis) addUnique(cachedKeywords.ddPelvis, cachedKeywords.ddPelvisCount, kw);
+                        if (chest) addUnique(cachedKeywords.ddChest, cachedKeywords.ddChestCount, kw);
+                    }
+                }
+                cachedKeywords.resolved = (cachedKeywords.actorTypeNPC != nullptr);
+            }
             const auto loaded = [data](const char* name) { const auto file = data->LookupModByName(name); return file && file->compileIndex != 0xFF; };
             integrationFlags = 1u | (loaded("OStim.esp") ? 2u : 0u) | (loaded("SexLab.esm") ? 4u : 0u) |
                 (loaded("Bathing in Skyrim.esp") ? 8u : 0u) | (ostimFaction ? 16u : 0u) |
                 (sexlabFaction ? 32u : 0u) | ((bathingSpell || bathingEffects[0] || bathingEffects[1]) ? 64u : 0u);
         }
         installed = true;
-        logger::info("NPC Fixer v1.4.1 installed; optional OStim/SexLab faction guards: {}/{} (OStim={:08X}, SexLab={:08X})",
+        logger::info("NPC Fixer v1.4.11 installed; optional OStim/SexLab faction guards: {}/{} (OStim={:08X}, SexLab={:08X})",
             ostimFaction != nullptr, sexlabFaction != nullptr,
             ostimFaction ? ostimFaction->GetFormID() : 0u,
             sexlabFaction ? sexlabFaction->GetFormID() : 0u);
-        logger::info("Optional Bathing in Skyrim Renewed: {}; protection={}, post-bath grace={}s; modularOutfits={}, deviousDevices={}",
+        logger::info("Optional Bathing in Skyrim Renewed: {}; protection={}, post-bath grace={}s; modularOutfits={}, deviousDevices={} (cachedKW={}, ddKW={})",
             (bathingSpell || bathingEffects[0] || bathingEffects[1]) ? "detected" : "not detected",
             config.protectBathingActors, config.bathingGrace,
-            config.respectModularOutfits, config.protectDeviousDevices);
+            config.respectModularOutfits, config.protectDeviousDevices,
+            cachedKeywords.resolved, cachedKeywords.ddAnyCount);
+        if (auto log = spdlog::default_logger()) log->flush();
         return true;
     }
 }

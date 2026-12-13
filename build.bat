@@ -4,7 +4,7 @@ chcp 65001 >nul
 
 cd /d "%~dp0"
 
-set "MOD_VERSION=1.4.1"
+set "MOD_VERSION=1.4.11"
 set "PROJECT_DIR=%~dp0"
 if "%PROJECT_DIR:~-1%"=="\" set "PROJECT_DIR=%PROJECT_DIR:~0,-1%"
 for %%I in ("%PROJECT_DIR%\..") do set "PARENT_DIR=%%~fI"
@@ -184,13 +184,23 @@ rem Verhindert, dass UTC/CET-Zeitstempel aus ZIP-Archiven Ninja dazu bringen, al
 if exist "%BUILD_DIR%\CMakeFiles\NakedNPCFix.dir\src" (
     del /f /q "%BUILD_DIR%\CMakeFiles\NakedNPCFix.dir\src\*.obj" >nul 2>&1
 )
+if exist "%BUILD_DIR%\NakedNPCFix.dir\Release" (
+    del /f /q "%BUILD_DIR%\NakedNPCFix.dir\Release\*.obj" >nul 2>&1
+)
 if exist "%BUILD_DIR%\CMakeFiles\NPCFixPolicyTests.dir\tests" (
     del /f /q "%BUILD_DIR%\CMakeFiles\NPCFixPolicyTests.dir\tests\*.obj" >nul 2>&1
+)
+if exist "%BUILD_DIR%\NPCFixPolicyTests.dir\Release" (
+    del /f /q "%BUILD_DIR%\NPCFixPolicyTests.dir\Release\*.obj" >nul 2>&1
 )
 if exist "%BUILD_DIR%\NakedNPCFix.dll" del /f /q "%BUILD_DIR%\NakedNPCFix.dll" >nul 2>&1
 if exist "%BUILD_DIR%\Release\NakedNPCFix.dll" del /f /q "%BUILD_DIR%\Release\NakedNPCFix.dll" >nul 2>&1
 
-echo [2/4] Kompiliere NakedNPCFix v%MOD_VERSION% ^(Release, Log: build-latest.log^)...
+tasklist /fi "IMAGENAME eq SkyrimSE.exe" 2>nul | find /i "SkyrimSE.exe" >nul
+if not errorlevel 1 (
+    echo [WARN] SkyrimSE.exe laeuft noch - bitte schliessen, falls Linken/Kopieren der DLL fehlschlaegt!
+)
+echo [2/4] Kompiliere NakedNPCFix v%MOD_VERSION% ^(Release, Log: build-latest.log - kann 10-90s dauern^)...
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target NakedNPCFix --config Release --parallel >> "%LOG_FILE%" 2>&1
 
 if errorlevel 1 (
@@ -211,7 +221,8 @@ if not exist "%PROJECT_DIR%\tests\policy_tests.cpp" (
 
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target NPCFixPolicyTests --config Release --parallel >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
-    echo [WARN] NPCFixPolicyTests konnte nicht kompiliert werden ^(Details in build-latest.log^).
+    echo [WARN] NPCFixPolicyTests konnte nicht kompiliert werden ^(Auszug aus build-latest.log^):
+    powershell -NoProfile -Command "Get-Content -LiteralPath $env:LOG_FILE -Tail 25"
     goto :after_tests
 )
 

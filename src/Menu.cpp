@@ -31,15 +31,18 @@ namespace NPCFixMenu
         };
         Notice settingsNotice;
         Notice scanNotice;
+        bool hasUnsavedChanges{};
         void __stdcall RenderSettings()
         {
             auto value = Settings::GetSingleton().Capture();
             bool changed{};
-            ImGui::TextWrapped("NPC Fixer v1.4.1 - changes apply live. Use Save INI to keep them after restarting Skyrim.");
+            ImGui::TextWrapped(hasUnsavedChanges
+                ? "NPC Fixer v1.4.11 - [Unsaved live changes] Click Save INI to keep them after restarting Skyrim."
+                : "NPC Fixer v1.4.11 - changes apply live. Use Save INI to keep them after restarting Skyrim.");
             ImGui::SeparatorText("Repair options");
             changed |= ImGui::Checkbox("Repair missing torso clothing", &value.fixNakedness);
             changed |= ImGui::Checkbox("Also restore missing hands and feet (gloves/boots)", &value.fixHandsAndFeet);
-            changed |= ImGui::Checkbox("Respect modular 2-piece outfits (e.g. TAWOBA chest + pelvis slots)", &value.respectModularOutfits);
+            changed |= ImGui::Checkbox("Respect & restore modular 2-piece outfits (TAWOBA/TEWOBA/bikini slots 46/49/52/56)", &value.respectModularOutfits);
             changed |= ImGui::Checkbox("Use deep 3D reset (DoReset3D) on persistent/desynced faults", &value.useDeep3DReset);
             bool includeFollowers = !value.ignoreFollowers;
             if (ImGui::Checkbox("Include followers and commanded actors", &includeFollowers)) {
@@ -62,12 +65,28 @@ namespace NPCFixMenu
             ImGui::SeparatorText("Diagnostics");
             changed |= ImGui::Checkbox("Log repair requests", &value.logFixes);
             changed |= ImGui::Checkbox("Verbose queue/cancellation logging", &value.verboseLogging);
-            if (changed) { Settings::GetSingleton().Apply(value); settingsNotice.Set("Live settings updated; not yet saved to INI."); }
-            if (ImGui::Button("Save INI")) settingsNotice.Set(Settings::GetSingleton().Save() ? "Settings saved to NakedNPCFix.ini." : "Save failed. Live settings remain active; check file permissions.");
+            if (changed) {
+                Settings::GetSingleton().Apply(value);
+                hasUnsavedChanges = true;
+                settingsNotice.Set("Live settings updated; not yet saved to INI.");
+            }
+            if (ImGui::Button("Save INI")) {
+                const bool saved = Settings::GetSingleton().Save();
+                if (saved) hasUnsavedChanges = false;
+                settingsNotice.Set(saved ? "Settings saved to NakedNPCFix.ini." : "Save failed. Live settings remain active; check file permissions.");
+            }
             ImGui::SameLine();
-            if (ImGui::Button("Reload INI")) settingsNotice.Set(Settings::GetSingleton().Load() ? "INI settings reloaded and applied live." : "INI could not be read; current settings kept.");
+            if (ImGui::Button("Reload INI")) {
+                const bool loaded = Settings::GetSingleton().Load();
+                if (loaded) hasUnsavedChanges = false;
+                settingsNotice.Set(loaded ? "INI settings reloaded and applied live." : "INI could not be read; current settings kept.");
+            }
             ImGui::SameLine();
-            if (ImGui::Button("Restore defaults")) { Settings::GetSingleton().Apply({}); settingsNotice.Set("Default settings applied live; use Save INI to keep them."); }
+            if (ImGui::Button("Restore defaults")) {
+                Settings::GetSingleton().Apply({});
+                hasUnsavedChanges = true;
+                settingsNotice.Set("Default settings applied live; use Save INI to keep them.");
+            }
             settingsNotice.Render();
         }
         void __stdcall RenderStatus()

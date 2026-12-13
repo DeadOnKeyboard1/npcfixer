@@ -6,6 +6,7 @@
 #include "Settings.h"
 #include "Menu.h"
 #include <spdlog/sinks/null_sink.h>
+#include <array>
 
 void InitializeLog() {
     spdlog::set_default_logger(std::make_shared<spdlog::logger>("NPCFixer", std::make_shared<spdlog::sinks::null_sink_mt>()));
@@ -31,7 +32,7 @@ void InitializeLog() {
 }
 
 SKSEPluginInfo(
-    .Version = { 1, 4, 1, 0 },
+    .Version = { 1, 4, 11, 0 },
     .Name = "NPCFixer",
     .Author = "arifkulpu",
     .StructCompatibility = SKSE::StructCompatibility::Dependent,
@@ -56,26 +57,33 @@ namespace Console {
             return;
         }
 
-        for (std::uint32_t i = 0; i < RE::SCRIPT_FUNCTION::Commands::kConsoleCommandsEnd; ++i) {
-            auto& command = commands[i];
-            if (command.functionName && std::string_view(command.functionName) == "ToggleNavMesh") {
-                const char* name = "fixnpcs";
-                const char* sn = "fnp";
-                const char* help = "Force-scan and repair nearby naked or invisible NPCs.";
+        constexpr std::array<std::string_view, 4> kCandidateSlots{
+            "ToggleNavMesh", "TogglePathLine", "ToggleOcclusion", "ToggleBounds"
+        };
+        for (const auto targetSlot : kCandidateSlots) {
+            for (std::uint32_t i = 0; i < RE::SCRIPT_FUNCTION::Commands::kConsoleCommandsEnd; ++i) {
+                auto& command = commands[i];
+                if (!command.functionName || std::string_view(command.functionName) != targetSlot) continue;
+                if (command.conditionFunction != nullptr || command.numParams != 0) continue;
 
-                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.functionName), reinterpret_cast<std::uintptr_t>(name));
-                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.shortName), reinterpret_cast<std::uintptr_t>(sn));
-                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.helpString), reinterpret_cast<std::uintptr_t>(help));
+                static constexpr char kName[] = "fixnpcs";
+                static constexpr char kShortName[] = "fnp";
+                static constexpr char kHelp[] = "Force-scan and repair nearby naked or invisible NPCs.";
+
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.functionName), reinterpret_cast<std::uintptr_t>(kName));
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.shortName), reinterpret_cast<std::uintptr_t>(kShortName));
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.helpString), reinterpret_cast<std::uintptr_t>(kHelp));
                 REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.executeFunction), reinterpret_cast<std::uintptr_t>(FixNpcs));
 
                 REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.numParams), static_cast<std::uint16_t>(0));
                 REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.params), reinterpret_cast<std::uintptr_t>(nullptr));
                 REL::safe_write(reinterpret_cast<std::uintptr_t>(&command.referenceFunction), false);
 
-                logger::info("Console command 'fixnpcs' ('fnp') registered on ToggleNavMesh.");
-                break;
+                logger::info("Console command 'fixnpcs' ('fnp') registered on {}.", targetSlot);
+                return;
             }
         }
+        logger::warn("Console command 'fixnpcs' could not be registered (all candidate debug slots already in use).");
     }
 }
 
@@ -96,6 +104,7 @@ void OnMessage(SKSE::MessagingInterface::Message* a_msg) {
         VisibilityFixer::SetGameActive(false);
         break;
     case SKSE::MessagingInterface::kNewGame:
+        VisibilityFixer::ClearFixedActors();
         VisibilityFixer::SetGameActive(true);
         break;
     case SKSE::MessagingInterface::kPostLoadGame:
@@ -116,7 +125,7 @@ SKSEPluginLoad(SKSE::LoadInterface* a_skse) {
     Settings::GetSingleton().Load();
 
     auto ver = a_skse->RuntimeVersion();
-    logger::info("NPC Fixer v1.4.1 loading (Runtime: {})", ver.string());
+    logger::info("NPC Fixer v1.4.11 loading (Runtime: {})", ver.string());
 
     auto messaging = SKSE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(OnMessage)) {
@@ -125,6 +134,7 @@ SKSEPluginLoad(SKSE::LoadInterface* a_skse) {
     }
 
     logger::info("NPC Fixer loaded successfully.");
+    if (auto log = spdlog::default_logger()) log->flush();
 
     return true;
 }
