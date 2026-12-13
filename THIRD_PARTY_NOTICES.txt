@@ -1,35 +1,15 @@
-NPC Fixer - Third-Party Notices & License Summary
-=================================================
+THIRD-PARTY NOTICES (Statically Linked Binary Dependencies)
+===========================================================
 
-Project License:
-  NPC Fixer is distributed under the GNU General Public License v3.0 or later
-  (GPL-3.0-or-later), with the CommonLibSSE-NG Modding Exception and Linking
-  Exception where applicable for Skyrim SE/AE/VR runtime interoperability.
-  Full license text: see LICENSE (or Docs/NPCFixer/LICENSE.txt in release ZIPs).
-  Corresponding Source: https://github.com/DeadOnKeyboard1/npcfixer
+NPC Fixer (NakedNPCFix.dll) is licensed under GPL-3.0-or-later (see LICENSE).
+Corresponding source: https://github.com/DeadOnKeyboard1/npcfixer
 
-Based on original NPC Fixer concept by arifkulpu.
+The following permissive license notices are required for components statically
+compiled into NakedNPCFix.dll:
 
-The compiled plugin binary (NakedNPCFix.dll) statically links or includes
-headers from ONLY the following third-party components:
-
-------------------------------------------------------------------------------
-1. CommonLibSSE-NG (v16.7.0, commit 0174fa6c22c59a1bbd89dd01fae6d09d3f2aaef8)
-   URL:     https://github.com/alandtse/CommonLibSSE-NG
-   License: GPL-3.0-or-later WITH Modding Exception AND GPL-3.0 Linking Exception
-            (derived from CommonLibSSE by Ryan McKenzie, MIT License;
-             and CharmedBaryon/CommonLibSSE-NG, MIT License)
-------------------------------------------------------------------------------
-2. SKSE Menu Framework 3 API (Consumer Header)
-   URL:     https://github.com/QTR-Modding/SKSE-Menu-Framework-3-API
-   License: LGPL-2.1 (GNU Lesser General Public License v2.1; combined work
-            conveyed under GPL-3.0-or-later pursuant to LGPL-2.1 Section 3)
-------------------------------------------------------------------------------
-3. MinHook / HDE64 (v1.3.4 - hde64.c compiled via CommonLibSSE-NG)
-   URL:     https://github.com/TsudaKageyu/minhook
-   License: BSD-2-Clause
-   Copyright (c) 2009-2017 Tsuda Kageyu (MinHook)
-   Copyright (c) 2008-2009 Vyacheslav Patkov (Hacker Disassembler Engine 64)
+1. MinHook / HDE64 (BSD-2-Clause)
+   Copyright (c) 2009-2017 Tsuda Kageyu
+   Copyright (c) 2008-2009 Vyacheslav Patkov
 
    Redistribution and use in source and binary forms, with or without
    modification, are permitted provided that the following conditions are met:
@@ -38,32 +18,32 @@ headers from ONLY the following third-party components:
    2. Redistributions in binary form must reproduce the above copyright notice,
       this list of conditions and the following disclaimer in the documentation
       and/or other materials provided with the distribution.
-   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-   AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
-------------------------------------------------------------------------------
-4. spdlog
-   URL:     https://github.com/gabime/spdlog
-   License: MIT License
-   Copyright (c) 2016-present Gabi Melman and spdlog contributors.
-------------------------------------------------------------------------------
-5. {fmt}
-   URL:     https://github.com/fmtlib/fmt
-   License: MIT License
-   Copyright (c) 2012-present Victor Zverovich and {fmt} contributors.
-------------------------------------------------------------------------------
-6. DirectX Tool Kit (DirectXTK) & DirectXMath (via CommonLibSSE-NG)
-   URL:     https://github.com/microsoft/DirectXTK
-   License: MIT License
-   Copyright (c) Microsoft Corporation.
-------------------------------------------------------------------------------
 
-Standard MIT License Notice (applicable to MIT-licensed components above):
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions: The above copyright
-notice and this permission notice shall be included in all copies or
-substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
-WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+   INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING IN ANY WAY
+   OUT OF THE USE OF THIS SOFTWARE.
+
+2. MIT-Licensed Static Dependencies
+   - spdlog: Copyright (c) 2016-present Gabi Melman and spdlog contributors
+   - {fmt}: Copyright (c) 2012-present Victor Zverovich and {fmt} contributors
+   - DirectXTK / DirectXMath: Copyright (c) Microsoft Corporation
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.

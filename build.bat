@@ -4,7 +4,7 @@ chcp 65001 >nul
 
 cd /d "%~dp0"
 
-set "MOD_VERSION=1.4.0"
+set "MOD_VERSION=1.4.1"
 set "PROJECT_DIR=%~dp0"
 if "%PROJECT_DIR:~-1%"=="\" set "PROJECT_DIR=%PROJECT_DIR:~0,-1%"
 for %%I in ("%PROJECT_DIR%\..") do set "PARENT_DIR=%%~fI"

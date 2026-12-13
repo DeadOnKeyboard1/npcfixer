@@ -966,6 +966,10 @@ namespace VisibilityFixer
                 }
 
                 if (!config.AllowModels(dead)) continue;
+                // Corpses with loaded 3D/biped are not ghost corpses; ragdoll/gore/dismemberment mods
+                // legitimately alter or clear partClones, and calling Update3DModel() on a loaded corpse
+                // tears down the ragdoll and makes the corpse vanish.
+                if (dead) continue;
 
                 const bool hasAssignedArmorModel = (itemArmor != nullptr) && (model && *model);
                 const bool nakedBodyExpectsSkin = check.isBody && !obj.item && probe.skin && ArmorHasModelForSlot(actor, probe.skin, Slot::kBody);
@@ -1949,7 +1953,7 @@ namespace VisibilityFixer
                             if (usedDeepReset) {
                                 nextDeepResetAllowed = Now() + kDeepResetMinSpacingSeconds;
                             }
-                        } else {
+                        } else if (!dead) {
                             actor->Update3DModel();
                         }
                         const auto refreshFinished = Now();
@@ -2328,7 +2332,7 @@ namespace VisibilityFixer
                 (sexlabFaction ? 32u : 0u) | ((bathingSpell || bathingEffects[0] || bathingEffects[1]) ? 64u : 0u);
         }
         installed = true;
-        logger::info("NPC Fixer v1.4.0 installed; optional OStim/SexLab faction guards: {}/{} (OStim={:08X}, SexLab={:08X})",
+        logger::info("NPC Fixer v1.4.1 installed; optional OStim/SexLab faction guards: {}/{} (OStim={:08X}, SexLab={:08X})",
             ostimFaction != nullptr, sexlabFaction != nullptr,
             ostimFaction ? ostimFaction->GetFormID() : 0u,
             sexlabFaction ? sexlabFaction->GetFormID() : 0u);

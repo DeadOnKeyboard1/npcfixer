@@ -34,37 +34,19 @@ Native SKSE64 plugin for Skyrim SE / AE / VR that automatically detects and repa
 
 ## Building from Source
 
-### Requirements
-- Visual Studio 2022+ (MSVC x64, C++23)
-- CMake 3.24+ & Ninja
-- CommonLibSSE-NG & vcpkg (`spdlog`, `directxtk`)
-- SKSE Menu Framework 3 API headers
-
-### Build
-Run `build.bat` from the repository root (or `build.bat clean` for a full rebuild):
+Run `build.bat` from the repository root (requires Visual Studio 2022+ x64, CMake 3.24+, Ninja, CommonLibSSE-NG, vcpkg `spdlog`/`directxtk`, and SKSE Menu Framework 3 API headers):
 ```bat
 build.bat
 ```
-This builds `NakedNPCFix.dll`, runs all 229 automated policy regression tests (`NPCFixPolicyTests`), and packages a ready-to-install release archive (including `Docs/NPCFixer/LICENSE.txt` and `THIRD_PARTY_NOTICES.txt`) into `dist/`.
+Builds `NakedNPCFix.dll`, runs all 229 policy regression tests (`NPCFixPolicyTests`), and packages the release ZIP into `dist/`.
 
 ## Console Commands & Logging
 
 - `fixnpcs` / `fnp`: Triggers an immediate manual scan of nearby NPCs (plus full per-armor diagnostics for the console-selected NPC).
-- Logs are written to `Documents\My Games\Skyrim Special Edition\SKSE\NPCFixer.log`.
+- Logs: `Documents\My Games\Skyrim Special Edition\SKSE\NPCFixer.log`
 
-## License & Third-Party Notices
+## License
 
-This project is licensed under **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — see [LICENSE](LICENSE) for the full text. Corresponding source code for all distributed releases is published in this repository.
-
+Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE).
+Required notices for statically linked permissive dependencies (MinHook/HDE64 BSD-2-Clause; spdlog, {fmt}, DirectXTK/DirectXMath MIT) are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 Based on the original **NPC Fixer** concept by *arifkulpu*.
-
-Only the third-party components actually linked or compiled into `NakedNPCFix.dll` are listed below (full notices in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)):
-
-| Component | License | Usage |
-| --- | --- | --- |
-| [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) (v16.7.0) | GPL-3.0-or-later + Modding & Linking Exceptions | Core SKSE64 / Skyrim RE static library |
-| [SKSE Menu Framework 3 API](https://github.com/QTR-Modding/SKSE-Menu-Framework-3-API) | LGPL-2.1 | Optional in-game UI consumer header |
-| [MinHook / HDE64](https://github.com/TsudaKageyu/minhook) (v1.3.4) | BSD-2-Clause | x64 instruction length decoder via CommonLibSSE-NG |
-| [spdlog](https://github.com/gabime/spdlog) | MIT | File logging |
-| [{fmt}](https://github.com/fmtlib/fmt) | MIT | String formatting via spdlog |
-| [DirectXTK / DirectXMath](https://github.com/microsoft/DirectXTK) | MIT | Math & utility headers via CommonLibSSE-NG |

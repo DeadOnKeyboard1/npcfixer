@@ -35,7 +35,7 @@ namespace NPCFixMenu
         {
             auto value = Settings::GetSingleton().Capture();
             bool changed{};
-            ImGui::TextWrapped("NPC Fixer v1.4.0 - changes apply live. Use Save INI to keep them after restarting Skyrim.");
+            ImGui::TextWrapped("NPC Fixer v1.4.1 - changes apply live. Use Save INI to keep them after restarting Skyrim.");
             ImGui::SeparatorText("Repair options");
             changed |= ImGui::Checkbox("Repair missing torso clothing", &value.fixNakedness);
             changed |= ImGui::Checkbox("Also restore missing hands and feet (gloves/boots)", &value.fixHandsAndFeet);

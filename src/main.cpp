@@ -31,7 +31,7 @@ void InitializeLog() {
 }
 
 SKSEPluginInfo(
-    .Version = { 1, 4, 0, 0 },
+    .Version = { 1, 4, 1, 0 },
     .Name = "NPCFixer",
     .Author = "arifkulpu",
     .StructCompatibility = SKSE::StructCompatibility::Dependent,
@@ -116,7 +116,7 @@ SKSEPluginLoad(SKSE::LoadInterface* a_skse) {
     Settings::GetSingleton().Load();
 
     auto ver = a_skse->RuntimeVersion();
-    logger::info("NPC Fixer v1.4.0 loading (Runtime: {})", ver.string());
+    logger::info("NPC Fixer v1.4.1 loading (Runtime: {})", ver.string());
 
     auto messaging = SKSE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(OnMessage)) {
