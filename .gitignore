@@ -1,0 +1,31 @@
+# Build outputs & CMake caches
+build/
+_work/
+dist/
+out/
+.vs/
+CMakeUserPresets.json
+vcpkg_installed/
+
+# Compiled binaries, symbols, objects & archives
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.exe
+*.ilk
+*.idb
+*.zip
+*.7z
+*.rar
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.user
+*.suo
+
+# Local upload helper
+github_upload.bat
